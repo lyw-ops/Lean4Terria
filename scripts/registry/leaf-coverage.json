@@ -1,0 +1,29 @@
+{
+ "_note": "Manual coverage overrides (field-by-field over .lake/registry/leaf-coverage.auto.json). Keep a 'why' for every override.",
+ "weapon-stats": {
+  "itemsAspect": "stats",
+  "why": "supported-items.json lists items whose Item.SetDefaults-derived numbers (damage/defense/crit/…) are transcribed; that is a stats aspect, not the item's use behaviour, so it must not raise item status"
+ },
+ "healing-potions": {
+  "items": [
+   5,
+   28,
+   110,
+   126,
+   188,
+   189,
+   226,
+   227,
+   499,
+   500,
+   1134,
+   1912,
+   2209,
+   2314,
+   3001,
+   3544,
+   5496
+  ],
+  "why": "the 17-entry item table the leaf compares (itemsRule in the auto map); ids read from Lean4Terria/OriginalHealingPotions.lean:64 itemInfo"
+ }
+}

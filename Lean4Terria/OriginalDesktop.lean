@@ -2088,6 +2088,28 @@ private def drawNightEnemies (scene : Scene) (camera : Camera) : IO Unit := do
     sprites := sprites.push (← IO.ofExcept (OriginalNightEnemies.npcSprite enemy view light))
   OriginalDesktopDialogue.drawSprites sprites
 
+/-- Eye of Cthulhu (`NPC_4`, 110 × 996: six 166-pixel frames) and its Servants (`NPC_5`, 20 × 64: two
+32-pixel frames) at the leaf's `frameY` and `rotation`, lit at the NPC centre. Placement follows the generic
+`Main.DrawNPCDirect` (frame bottom on the hitbox bottom + 4, origin at the frame centre) with
+`NPCAddHeight` / `drawOffsetY` taken as 0 — not surveyed natively; the Eye's afterimages, the boss bar and
+the boss music are not drawn / played here. -/
+private def drawEyeOfCthulhu (scene : Scene) (camera : Camera) : IO Unit := do
+  for actor in scene.state.combat.actors do
+    let some a := actor.eyeOfCthulhu? | continue
+    let n := a.body
+    if !n.active then continue
+    let eye := a.typeId == OriginalEyeOfCthulhu.eyeType
+    let (asset, w, h) : String × Nat × Nat := if eye then ("NPC_4", 110, 166) else ("NPC_5", 20, 32)
+    let x := n.position.x.toFloat + (n.width / 2 : Nat).toFloat - camera.x.toFloat
+    let y := n.position.y.toFloat + n.height.toFloat - h.toFloat + 4 + (h / 2 : Nat).toFloat +
+      n.gfxOffY.toFloat - camera.y.toFloat
+    if x < -(w.toFloat) || x ≥ screenWidth.toFloat + w.toFloat || y < -(h.toFloat) || y ≥ screenHeight.toFloat + h.toFloat then
+      continue
+    let center := a.center
+    let tint := scene.light.color (center.x / 16).toUInt32.toNat (center.y / 16).toUInt32.toNat
+    posedSprite asset n.frameY.toNat.toUInt32 w.toUInt32 h.toUInt32 tint x y
+      (w / 2 : Nat).toFloat (h / 2 : Nat).toFloat n.scale.toFloat n.rotation.toFloat false
+
 private def drawGores (scene : Scene) (camera : Camera) : IO Unit := do
   let view : OriginalCollision.Vector := ⟨OriginalCollision.single camera.x, OriginalCollision.single camera.y⟩
   for p in scene.state.combat.gorePool.particles do
@@ -2146,6 +2168,7 @@ private def draw (scene : Scene) (patch : Option FramePatch) (camera : Camera)
   drawCursedSkulls scene camera
   drawOldShakingChests scene camera
   drawNightEnemies scene camera
+  drawEyeOfCthulhu scene camera
   OriginalDesktopDialogue.drawSprites scene.spikeBallDraws
   drawSkeletron scene camera
   drawBunnies scene camera
@@ -2348,6 +2371,9 @@ private def runLoop (initial : OriginalSession.State) (patch : Option FramePatch
   if !equipmentBoundaries.isEmpty then
     let note := s!"{equipmentBoundaries.size} equipment effects not applied (see the log)"
     exportStatus := some ((exportStatus.map (· ++ "  ·  ")).getD "" ++ note)
+  -- town-spawn and wiring parts the session cannot run are named once each on stderr as they first apply
+  let mut worldGenShown := 0
+  let mut wiringShown := 0
   repeat
     if ← shouldClose then break
     let keys ← originalInput
@@ -2483,7 +2509,25 @@ private def runLoop (initial : OriginalSession.State) (patch : Option FramePatch
       for played in scene.state.quickSounds do
         playTileHitSound played.request.typeId.toUInt32 played.request.style.toUInt32
           played.variation.toUInt32 played.volume played.pan played.pitch
+      -- B2 (S03): the bow's Item_5 use sound, resolved in ItemCheck. Until native/desktop.c has an Item_5 voice
+      -- (requested from A, SOCKET-REQUESTS S03) the backend refuses it: reported on stderr, never dropped silently.
+      for played in scene.state.bowUseSounds do
+        try (playTileHitSound played.typeId.toUInt32 played.style.toUInt32 played.variation.toUInt32
+            played.volume played.pan played.pitch)
+        catch e => IO.eprintln s!"bow use sound boundary: {e}"
       -- END B-ZONE actions-quick-sounds
+      -- Wiring.HitSwitch's Mech sound (type 28): until native/desktop.c has a Mech voice the backend refuses it,
+      -- reported on stderr, never dropped silently
+      for played in scene.state.switchSounds do
+        try (playTileHitSound played.request.typeId.toUInt32 played.request.style.toUInt32
+            played.variation.toUInt32 played.volume played.pan played.pitch)
+        catch e => IO.eprintln s!"switch sound boundary: {e}"
+      for note in scene.state.worldGenBoundaries.extract worldGenShown scene.state.worldGenBoundaries.size do
+        IO.eprintln s!"Not run: {note}"
+      worldGenShown := scene.state.worldGenBoundaries.size
+      for note in scene.state.wiringBoundaries.extract wiringShown scene.state.wiringBoundaries.size do
+        IO.eprintln s!"Not run: {note}"
+      wiringShown := scene.state.wiringBoundaries.size
       for played in scene.state.pickupSounds ++ (scene.state.tileHitEffects.map (·.resolvedSounds)).getD #[] do
         playTileHitSound played.request.typeId.toUInt32 played.request.style.toUInt32
           played.variation.toUInt32 played.volume played.pan played.pitch

@@ -5,6 +5,8 @@ import Lean4Terria.OriginalDungeonMechanic
 import Lean4Terria.OriginalCursedSkull
 import Lean4Terria.OriginalDungeonSlime
 import Lean4Terria.OriginalDungeonSpikeBall
+import Lean4Terria.OriginalEyeOfCthulhu
+import Lean4Terria.OriginalHousingTables
 import Lean4Terria.OriginalOldSlime
 import Lean4Terria.OriginalNightEnemies
 import Lean4Terria.OriginalNpcSound
@@ -60,6 +62,8 @@ inductive Actor where
   | forestBird (bird : Bird) (immune : Nat := 0)
   | forestSnail (snail : Snail)
   | skeletronPart (part : Part)
+  /-- Eye of Cthulhu (type 4) or Servant of Cthulhu (type 5): the released leaf `OriginalEyeOfCthulhu`. -/
+  | eyeOfCthulhu (a : OriginalEyeOfCthulhu.Actor)
   | savedNpc (typeId : Int)
   deriving Inhabited
 
@@ -80,6 +84,7 @@ def Actor.active : Actor → Bool
   | .forestBird bird _ => bird.active
   | .forestSnail snail => snail.active
   | .skeletronPart part => part.active
+  | .eyeOfCthulhu a => a.body.active
   | .savedNpc _ => true
 
 def Actor.typeId : Actor → Int
@@ -99,6 +104,7 @@ def Actor.typeId : Actor → Int
   | .forestBird bird _ => bird.kind.typeId
   | .forestSnail snail => snail.type
   | .skeletronPart part => part.typeId
+  | .eyeOfCthulhu a => a.typeId
   | .savedNpc typeId => typeId
 
 inductive Projectile where
@@ -149,6 +155,22 @@ inductive AngryBonesSound where
   | hit
   | killed
 
+/-- World facts the Eye of Cthulhu (4) and its Servants (5) read in this session, set by the session
+before each update (`State.eyeWorld`). -/
+structure EyeWorld where
+  /-- `WorldGen.crimson` (the Eye's ore and seed drops). -/
+  crimson : Bool
+  /-- `NPC.downedBoss1` as the world was loaded; the session's own kills are `State.eyeDefeated`. -/
+  downedBoss1 : Bool
+  /-- The 19 global drop rules are quiet: not hard mode, no Halloween / Christmas, no slime rain. -/
+  quietGlobals : Bool
+  /-- `Main.remixWorld` (`Main.IsItDay()` and the remix paths the leaf does not transcribe). -/
+  remixWorld : Bool := false
+  /-- `Main.player[myPlayer]`: `inventory[selectedItem].type` and whether `Player.scope` is known to be
+  false (a scope accessory equipped: `none`, the spawn area would be unknown). -/
+  heldItem : Nat := 0
+  scope : Option Bool := some false
+
 /-- Each phase keeps the random stream used by the corresponding vanilla `SwapRandom` call.
 The player phase shares its stream with the rest of `Player.Update`. -/
 structure State where
@@ -186,6 +208,17 @@ structure State where
   oldManRetired : Bool := false
   oldManChanged : Bool := false
   skeletronDefeated : Bool := false
+  /-- World facts of the Eye of Cthulhu leaf for this update (`none`: an Eye or Servant update or death
+  is a boundary). -/
+  eyeWorld : Option EyeWorld := none
+  /-- `NPC.downedBoss1` set by an Eye kill in this session (the header keeps the loaded value). -/
+  eyeDefeated : Bool := false
+  /-- `NPC.EoCKilledToday` set by an Eye kill in this session. -/
+  eocKilledToday : Bool := false
+  /-- Boss announcements of this update in order (`ChatHelper.BroadcastChatMessage` → `Main.NewText`,
+  colour `ChatColors.BossOrEvent` 175/75/255): "… has awoken!" / "… has been defeated!". Each one's
+  MenuTick `SoundStyle` sample is taken by the session where the line arises. -/
+  bossChats : Array OriginalEyeOfCthulhu.Chat := #[]
   /-- Persistent world progress for savedMechanic and rescued resident export. -/
   mechanicRescued : Bool := false
   mechanicNames : Array String := #[]
@@ -357,6 +390,11 @@ def Actor.skeletron? : Actor → Option Part
   | .skeletronPart part => some part
   | _ => none
 
+/-- The Eye of Cthulhu (4) or a Servant (5) in this slot. -/
+def Actor.eyeOfCthulhu? : Actor → Option OriginalEyeOfCthulhu.Actor
+  | .eyeOfCthulhu a => some a
+  | _ => none
+
 private def Actor.toNpc : Actor → Npc
   | .empty | .savedNpc _ =>
     { active := false, position := ⟨0, 0⟩, width := 0, height := 0, life := 0, lifeMax := 0, defense := 0 }
@@ -401,6 +439,13 @@ private def Actor.toNpc : Actor → Npc
       width := slime.width, height := slime.height, life := slime.life, lifeMax := slime.lifeMax
       defense := slime.defense, knockBackResist := slime.knockBackResist, justHit := slime.justHit
       immune := (slime.immune[0]?.getD 0).toNat }
+  | .eyeOfCthulhu a =>
+    -- types 4 and 5 are `noGravity` / `noTileCollide` (`SetDefaults`, the leaf's UpdateNPC shell)
+    let n := a.body
+    { active := n.active, position := n.position, velocity := n.velocity
+      width := n.width, height := n.height, life := n.life, lifeMax := n.lifeMax
+      defense := n.defense, knockBackResist := n.knockBackResist, justHit := n.justHit
+      noGravity := true, noTileCollide := true, immune := (n.immune[0]?.getD 0).toNat }
   | .tombstoneGhost ghost =>
     { active := ghost.active, position := ghost.position, velocity := ghost.velocity
       width := ghost.width, height := ghost.height, life := ghost.life, lifeMax := ghost.lifeMax
@@ -428,6 +473,10 @@ private def Actor.applyHit (actor : Actor) (npc : Npc) (target : OriginalGreenSl
         immune := snail.immune.set! 0 npc.immune, justHit := npc.justHit }
     | .skeletronPart part => .skeletronPart { part with
         active, life := npc.life, velocity := npc.velocity, immune := npc.immune }
+    | .eyeOfCthulhu a => .eyeOfCthulhu { a with
+        body := { a.body with active, life := npc.life, velocity := npc.velocity
+                              immune := a.body.immune.set! 0 npc.immune, justHit := npc.justHit }
+        interacted := a.interacted || playerInteraction }
     | .greenSlime slime => .greenSlime { slime with
         active, life := npc.life, velocity := npc.velocity
         immune := slime.immune.set! 0 npc.immune, justHit := npc.justHit
@@ -488,6 +537,7 @@ def State.updateProtectedSpawnSlots (state : State) : State :=
     doorSounds := #[]
     waterSphereHit := false
     waterSphereKilled := false
+    bossChats := #[]
     protectedSlots := state.protectedSlots.mapIdx fun i protection =>
       if state.actors[i]?.any (·.active) then 2 else protection - 1 }
 
@@ -551,6 +601,8 @@ private def Actor.contactSource : Actor → Option (Int × String)
   | .tombstoneGhost ghost => some (ghost.damage, "Ghost")
   | .skeletronPart part =>
     some (part.damage, if part.typeId == OriginalSkeletron.guardianType then "Dungeon Guardian" else "Skeletron")
+  | .eyeOfCthulhu a =>
+    some (a.body.damage, if a.typeId == OriginalEyeOfCthulhu.eyeType then "Eye of Cthulhu" else "Servant of Cthulhu")
 
 structure ContactResult where
   body : Body
@@ -652,6 +704,138 @@ def State.contact (state : State) (body : Body) (health : Health) (random : Unif
       text := hit.text,hurt := hit.hurt,sound := hit.sound,hitDirection := hit.hitDirection}
   return {body,health,random}
 
+/-! ### Eye of Cthulhu and its Servants (`OriginalEyeOfCthulhu`, released leaf) -/
+
+/-- `Main.player[0]` as the Eye leaf reads it. -/
+def eyePlayer (body : Body) (dead : Bool) (itemAnimation heldItem : Nat := 0) (scope : Bool := false) :
+    OriginalEyeOfCthulhu.PlayerView :=
+  { index := 0, dead, position := body.position, width := body.width, height := body.height
+    itemAnimation := itemAnimation, heldItem, scope }
+
+/-- `NPC.IsSpawnSlotInUse(i)` (`active || spawnSlotProtected[i] > 0`) over the session's slots. The leaf's
+`replaceable` pass (`CanBeReplacedByOtherNPCs`) is reached only when every slot from `start` is in use:
+callers check `eyeSlotsFull` first and stop there. -/
+def State.eyeSlots (state : State) : OriginalEyeOfCthulhu.SlotView :=
+  { inUse := fun i => (state.actors[i]?.any (·.active)) || (state.protectedSlots[i]?.getD 0) > 0 }
+
+def State.eyeSlotsFull (state : State) (start : Nat) : Bool :=
+  (List.range' start (200 - start)).all state.eyeSlots.inUse
+
+/-- `Spawner` tile reads of `SpawnOnPlayer` on the collision grid: `nactive() && tileSolid[type]`,
+`wallHouse[wall]`, lava. -/
+def eyeSpawnTiles (grid : Grid) : OriginalEyeOfCthulhu.SpawnTiles :=
+  let tileAt := fun (x y : Int) =>
+    if 0 ≤ x && x < grid.width && 0 ≤ y && y < grid.height then some (grid.tileAt x.toNat y.toNat) else none
+  { nactiveSolid := fun x y => match tileAt x y with
+      | some t => match t.id with
+        | some id => !t.actuated && (grid.rules id).solid
+        | none => false
+      | none => false
+    houseWall := fun x y => match tileAt x y with
+      | some t => OriginalHousingTables.wallHouse[t.wall.toNat]?.getD false
+      | none => false
+    lava := fun x y => match tileAt x y with
+      | some t => match t.liquid with
+        | some l => l.kind == .lava && l.amount > 0
+        | none => false
+      | none => false }
+
+/-- The leaf's `Env` for the local player (`Main.IsItDay()` = `dayTime` outside remix worlds). Errors name
+what the session cannot give: the world facts, `Player.scope`, a remix world. -/
+def State.eyeEnv (state : State) (grid : Grid) (dayTime : Bool) (body : Body) (dead : Bool)
+    (itemAnimation : Nat := 0) : Except String OriginalEyeOfCthulhu.Env := do
+  let some w := state.eyeWorld | throw "Eye of Cthulhu: world facts (EyeWorld) not given"
+  if w.remixWorld then throw "Eye of Cthulhu in a remix world (Main.IsItDay, remix paths) not transcribed"
+  let some scope := w.scope | throw "Eye of Cthulhu: Player.scope not tracked (a scope accessory is equipped)"
+  return { players := #[eyePlayer body dead itemAnimation w.heldItem scope], isDay := dayTime
+           worldWidth := grid.width, worldHeight := grid.height, slots := state.eyeSlots }
+
+/-- Land a boss `SpawnResult` (`NPC.SpawnBoss` → `NewNPC`): the actor in its slot with
+`spawnSlotProtected[slot] = 2` (`setActor`) and the announcement in `bossChats`. The generator is the
+caller's to write back. -/
+def State.placeEye (state : State) (spawn : OriginalEyeOfCthulhu.SpawnResult) : State :=
+  let state := match spawn.eye with
+    | some (slot, a) => state.setActor slot (.eyeOfCthulhu a)
+    | none => state
+  { state with bossChats := state.bossChats ++ spawn.chats }
+
+/-- `NPC.SpawnOnPlayer(plr, 4)` on the session's slots with the caller's `Main.rand` (the natural dusk
+spawn of `Main.UpdateTime`): the state with the Eye placed, and the generator the search left. -/
+def State.spawnEyeOnPlayer (state : State) (grid : Grid) (dayTime : Bool) (body : Body) (dead : Bool)
+    (plr : Nat) (random : UnifiedRandom) : Except String (State × UnifiedRandom) := do
+  let env ← state.eyeEnv grid dayTime body dead
+  if state.eyeSlotsFull 1 then
+    throw "NPC.SpawnOnPlayer(4): every NPC slot from 1 is in use (CanBeReplacedByOtherNPCs not known)"
+  let spawn := OriginalEyeOfCthulhu.spawnOnPlayer env (eyeSpawnTiles grid) plr random
+  return (state.placeEye spawn, spawn.random)
+
+/-- `checkDead`'s `DeathEnv` for the player the drop rules ask (`loot`). The DeathSound was already played
+by the strike's sound hook (`onStrikeSound`), so `playSound` is silent here. -/
+def State.eyeDeathEnv (state : State) (loot : Loot.Context) : Option OriginalEyeOfCthulhu.DeathEnv :=
+  state.eyeWorld.map fun w =>
+    { loot, crimson := w.crimson, downedBoss1 := w.downedBoss1 || state.eyeDefeated
+      quietGlobals := w.quietGlobals }
+
+/-- `Item.NewItem` of the leaf as a world drop: the leaf reports `Item.Center`; the session's drop position
+is the 16 × 16 `NewItem` box (`Loot.dropPosition`, the inverse of the leaf's own `fromLoot`), wet when
+it starts in liquid. -/
+def eyeItemDrop (grid : Option Grid) (d : OriginalEyeOfCthulhu.ItemDrop) : Drop :=
+  let position : OriginalCollision.Vector := ⟨d.center.x - 8, d.center.y - 8⟩
+  OriginalItems.droppedStack position d.velocity
+    { OriginalItems.Stack.ofItem d.item.toUInt16 d.stack with prefixId := d.prefixId.toUInt8 }
+    (grid.any fun g => OriginalItems.spawnWet g position)
+
+/-- `checkDead`'s world results for a struck Eye / Servant whose life reached 0 (its drops were made by
+`onKill` on the strike's stream): `downedBoss1`, `EoCKilledToday` and the defeat announcement, whose
+`Main.NewText` MenuTick is one `SoundStyle` sample with the strike's sounds. Unknown world facts, an
+error branch of the leaf and the first clear (`OnGameEventClearedForTheFirstTime(13)`) stop here. -/
+private def State.landEyeDeath (state : State) (index : Nat) (a : OriginalEyeOfCthulhu.Actor) : State :=
+  let stop := fun (state : State) (why : String) => { state with npcBoundary := state.npcBoundary.or (some (index, why)) }
+  match state.eyeDeathEnv {} with
+  | none => stop state s!"NPC.checkDead of type {a.typeId}: Eye of Cthulhu world facts not given"
+  | some env =>
+    -- the flags and announcements read neither the generator nor the loot context
+    match OriginalEyeOfCthulhu.checkDead env { a with body := { a.body with life := 0 } } (UnifiedRandom.seed 0) with
+    | .error why => stop state why
+    | .ok death =>
+      let state := { state with
+        eyeDefeated := state.eyeDefeated || (death.downedBoss1 && !env.downedBoss1)
+        eocKilledToday := state.eocKilledToday || death.eocKilledToday
+        bossChats := state.bossChats ++ death.chats
+        strikeStyleCalls := state.strikeStyleCalls + death.chats.size }
+      if death.firstClear then
+        stop state "Eye of Cthulhu first clear: NPC.SetEventFlagCleared → OnGameEventClearedForTheFirstTime(13) not landed"
+      else state
+
+/-- `Env.playSound` of the leaf at its call sites: without a client nothing is drawn; on a client NPCHit1
+(`PlaySound(3, x, y, 1)`) goes through the released night-enemy channel (an audible one draws its pitch);
+the other legacy sounds draw nothing here and `eyeSoundBoundary` stops at them. -/
+def eyePlaySound (audio : Option OriginalNightEnemies.AudioContext) :
+    OriginalEyeOfCthulhu.Sound → UnifiedRandom → UnifiedRandom :=
+  fun s r => match audio, s with
+    | some a, .legacy 3 x y 1 =>
+      let (table, index) := r.state
+      match OriginalNightEnemies.playAudio a {} ⟨3, 1, ⟨single x, single y⟩⟩ ⟨table, index⟩ with
+      | .ok out => ⟨out.random.table, out.random.inext⟩
+      | .error _ => r
+    | _, _ => r
+
+/-- What a client cannot honour of an update's sound requests: an audible NPCHit1 (its instance is not
+returned through `Env.playSound`, so the window would not play it) and every other legacy type. The
+audibility gate does not read the generator. -/
+def eyeSoundBoundary (audio : Option OriginalNightEnemies.AudioContext)
+    (sounds : Array OriginalEyeOfCthulhu.Sound) : Option String :=
+  match audio with
+  | none => none
+  | some a => sounds.findSome? fun s => match s with
+    | .legacy 3 x y 1 =>
+      match OriginalNightEnemies.playAudio a {} ⟨3, 1, ⟨single x, single y⟩⟩ (OriginalGreenSlime.Rng.seed 0) with
+      | .ok out => if out.played.isSome then
+          some s!"Eye of Cthulhu NPCHit1 at ({x}, {y}): the audible instance is not handed to the window" else none
+      | .error why => some why
+    | .legacy id x y style => some s!"Eye of Cthulhu legacy sound {id}/{style} at ({x}, {y}) not resolved on a client"
+    | .style id style _ => some s!"Eye of Cthulhu sound style {id}/{style} not resolved on a client"
+
 private def onKill (state : State) (env : Loot.Context) : OriginalStarterMelee.OnKill :=
   fun index npc random =>
     match state.actors[index]! with
@@ -685,6 +869,16 @@ private def onKill (state : State) (env : Loot.Context) : OriginalStarterMelee.O
       let loot := if part.typeId == OriginalSkeletron.guardianType then Loot.dungeonGuardian env position random
         else Loot.skeletron env position (part.typeId == headType) (npc.lifeMax > 1 && part.damage > 0) random
       (loot.drops, loot.random)
+    | .eyeOfCthulhu a =>
+      -- `checkDead` → `NPCLoot` on the strike's stream; unknown facts and error branches draw nothing
+      -- here and stop in `recordNpcStrike` (`landEyeDeath`)
+      match state.eyeDeathEnv env with
+      | none => (#[], random)
+      | some deathEnv =>
+        match OriginalEyeOfCthulhu.checkDead deathEnv
+            { a with body := { a.body with position := npc.position, life := npc.life } } random with
+        | .ok death => (death.items.map (eyeItemDrop env.grid), death.random)
+        | .error _ => (#[], random)
     | _ => (#[], random)
 
 private def combatEffects (pool : OriginalForestGuideArrow.DustPool)
@@ -762,7 +956,7 @@ def lootBoundary (env : Loot.Context) (actor : Actor) : Option String :=
   -- The shared slime, coin and recovery rules take the luck (`Loot.rollLuck`); the NPC-specific rules
   -- of the other modules still roll their `RollLuck` at luck 0.
   let luckAware := match actor with
-    | .greenSlime _ | .tombstoneGhost _ => true
+    | .greenSlime _ | .tombstoneGhost _ | .eyeOfCthulhu _ => true
     | _ => false
   if env.luck != 0 && !luckAware then
     some s!"loot of NPC type {actor.typeId} with Player.luck {env.luck}: its drop rules roll RollLuck at luck 0"
@@ -873,6 +1067,13 @@ private def State.recordNpcStrike (state : State) (index : Nat) (killed credited
     if !enemy.body.active || !killed || !(credited || enemy.body.playerInteraction) then state
     else if enemy.npcType == 3 then { state with zombieBanner := state.zombieBanner.recordKill }
     else { state with demonEyeBanner := state.demonEyeBanner.recordKill }
+  | .eyeOfCthulhu a =>
+    if !a.body.active then state else
+    -- StrikeNPC → HitEffect: types 4 / 5 have their own dust / gore, transcribed neither by the leaf
+    -- nor here. No banners; the bestiary kill credit has no session owner.
+    let why := s!"NPC.HitEffect of type {a.typeId} (Eye of Cthulhu / Servant) is not transcribed"
+    let state := { state with npcBoundary := state.npcBoundary.or (some (index, why)) }
+    if killed then state.landEyeDeath index a else state
   | _ => state
 
 /-- The sounds of a strike by the player on the NPC in `index` (`OriginalStarterMelee.OnSound`):
@@ -1103,7 +1304,9 @@ def State.advanceNpcs (state : State) (world : OriginalGreenSlime.World) (body :
   let mut npcBoundary := state.npcBoundary
   let mut combat := { state with
     skeletronRoared := false, oldManRetired := false, darkCasterSounds := #[], npcDrops := #[], npcTileEdits := #[] }
-  let spawnsDuringUpdate := actors.any (fun actor => actor.active && (actor.typeId == headType || actor.typeId == 32))
+  -- Skeletron's hands, the Dark Caster's water sphere and the Eye's Servants are born during the update
+  let spawnsDuringUpdate := actors.any (fun actor => actor.active &&
+    (actor.typeId == headType || actor.typeId == 32 || actor.typeId == (OriginalEyeOfCthulhu.eyeType : Int)))
   let maxSlot := if spawnsDuringUpdate then 200 else actors.size
   let target : OriginalForestOldManCurse.LocalTarget := { position := body.position, width := body.width, height := body.height }
   for index in [:maxSlot] do
@@ -1361,6 +1564,48 @@ def State.advanceNpcs (state : State) (world : OriginalGreenSlime.World) (body :
           combat := next
           random := nextRandom
         actors := actors.set! index (.skeletronPart hand)
+    | .eyeOfCthulhu a =>
+      if !a.body.active then continue
+      let live := { combat with actors }
+      match live.eyeEnv world.grid world.dayTime body dead itemAnimation with
+      | .error why => npcBoundary := npcBoundary.or (some (index, why))
+      | .ok env =>
+        if live.eyeSlotsFull 0 then
+          npcBoundary := npcBoundary.or
+            (some (index, "Eye of Cthulhu update with every NPC slot in use (CanBeReplacedByOtherNPCs not known)"))
+          continue
+        let env := { env with playSound := eyePlaySound audio }
+        let fx : OriginalEyeOfCthulhu.Effects := {
+          random := ⟨random.table, random.inext⟩
+          dust := { combat.dustPool view with enabled := view.isSome }
+          goreOccupied := combat.goreOccupied }
+        let frameHeight := if a.typeId == OriginalEyeOfCthulhu.eyeType then OriginalEyeOfCthulhu.eyeFrameHeight
+          else OriginalEyeOfCthulhu.servantFrameHeight
+        match OriginalEyeOfCthulhu.update env frameHeight a fx with
+        | .error why => npcBoundary := npcBoundary.or (some (index, why))
+        | .ok step =>
+          actors := actors.set! index (.eyeOfCthulhu step.actor)
+          let (table, cursor) := step.fx.random.state
+          random := ⟨table, cursor⟩
+          nearbyActiveNPCs := nearbyActiveNPCs + nearbyAmount step.nearby
+          noSpawnCycle := noSpawnCycle || step.deactivated
+          combat := { combat with guideDust := combat.guideDust ++ step.fx.particles }
+          -- the transformation's gores 6 / 7 / 8 take their exact slots, but Gore.Update / DrawGore of
+          -- these types is not ported
+          if !step.fx.gores.isEmpty then
+            let particles := step.fx.gores.foldl (init := combat.gorePool.particles) fun ps g =>
+              if g.slot < ps.size then
+                ps.set! g.slot { typeId := g.typeId, active := true, position := g.position
+                                 velocity := g.velocity, scale := g.scale }
+              else ps
+            combat := { combat with gorePool := { particles } }
+            npcBoundary := npcBoundary.or (some (index, "Eye of Cthulhu gores 6/7/8: Gore.Update and DrawGore not ported"))
+          if let some why := eyeSoundBoundary audio step.fx.sounds then
+            npcBoundary := npcBoundary.or (some (index, why))
+          -- servant births take their slot at once: later slots of this loop see (and update) them
+          for (slot, servant) in step.births do
+            combat := ({ combat with actors }).setActor slot (.eyeOfCthulhu servant)
+            actors := combat.actors
     | .empty | .savedNpc _ => pure ()
   return { combat with
     actors, npcRandom := random, nearbyActiveNPCs, noSpawnCycle
@@ -1396,17 +1641,35 @@ def State.advanceProjectile (state : State) (index : Nat) (grid : Grid) (body : 
     if !arrow.active then return (state, #[])
     let target (actor : Actor) : Option OriginalPlayerArrows.Target := (actor.arrowTarget).map fun t =>
       { npc := t.npc, slime := t.slime, dustAlpha := t.dustAlpha, dustColor := t.dustColor }
+    -- B2 (S03): PlayerArrows v2 sound channels. HitSound / DeathSound through the same resolver as the melee
+    -- strikes (`onStrikeSound`: counted as a SoundStyle call whether heard or not); Kill's Dig through
+    -- `digSound` (int overload: no SoundStyle sample). Both draw from the projectile stream at their native place.
+    let onKillSound : OriginalCollision.Vector → UnifiedRandom → Option OriginalStarterMelee.NpcSound × UnifiedRandom :=
+      match audio with
+      | some context => OriginalPlayerArrows.digSound context
+      | none => fun _ random => (none, random)
     let step := OriginalPlayerArrows.step {
-      grid, shooter, onKill := onKill state loot, onStrike := onStrike state grid view, text := state.npcText }
+      grid, shooter, onKill := onKill state loot, onStrike := onStrike state grid view, text := state.npcText
+      onSound := onStrikeSound state audio, onKillSound }
       arrow (state.actors.map target) state.projectileRandom { state.dustPool view with enabled := view.isSome }
     let accepted := (state.acceptNpcText step.text).setProjectile index (.woodenArrow step.arrow)
+    let hitSounds := (step.hit.map (·.sounds)).getD #[]
     let state := { accepted with
       guideDust := state.guideDust ++ step.dust
-      projectileRandom := step.random }
+      projectileRandom := step.random
+      -- call order: the strike's HitSound/DeathSound (in the hit), then Kill's Dig (the arrow dies after the hit)
+      strikeSounds := accepted.strikeSounds ++ hitSounds ++ step.sounds
+      strikeStyleCalls := accepted.strikeStyleCalls + ((step.hit.map (·.styleCalls)).getD 0) }
     let some hit := step.hit | return (state, #[])
-    -- the strike's HitSound / DeathSound is not resolved by the arrow leaf: a client stops here
-    let soundBoundary : Option String := if audio.isSome then
-        some s!"wooden arrow strike on NPC slot {hit.slot}: its hit/death sound is not resolved" else none
+    -- as for melee strikes: a client must not lose a strike sound the resolver cannot state exactly
+    let soundBoundary : Option String := if audio.isNone then none else
+      let id := (state.actors[hit.slot]?.getD .empty).typeId
+      match OriginalNpcSoundTable.styles id with
+      | none => some s!"wooden arrow strike on NPC type {id}: sound outside the plain legacy styles"
+      | some (hitStyle, deathStyle) =>
+        if hitStyle == 57 || (hit.strike.died && deathStyle == 10) then
+          some s!"wooden arrow strike on NPC type {id}: sound depends on the playing state of its instance"
+        else none
     let state := { state with projectileBoundary := state.projectileBoundary.or soundBoundary }
     let state := state.recordNpcStrike hit.slot hit.strike.died true
     let stop := if hit.strike.died then (lootBoundary loot (state.actors[hit.slot]?.getD .empty)).map (hit.slot, ·)

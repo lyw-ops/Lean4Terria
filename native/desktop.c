@@ -630,6 +630,11 @@ static Sound original_snow_ice_instances[3];
 static Sound original_item_potion[2];
 static Sound original_item_potion_instances[2];
 /* END B-ZONE quick-potion-voices */
+/* BEGIN B-ZONE bow-use-voice (S03, main A2 2026-11-20): Item_5, the bow's use sound (LegacySoundPlayer type 2
+   style 5 stops its previous instance like styles 2/3; the pitch is resolved by the session, no draw here). */
+static Sound original_item_bow;
+static Sound original_item_bow_instance;
+/* END B-ZONE bow-use-voice */
 static Sound original_pickup_grab;
 static Sound original_grab_instance;
 /* Player.PlayHurtSound: male (type 1), female (type 20), default voice (type 42 style 317). */
@@ -784,6 +789,9 @@ lean_obj_res terria_open(uint32_t width, uint32_t height, b_lean_obj_arg title) 
                 snprintf(name, sizeof name, "Item_%d", 2 + i);
                 original_item_potion[i] = load_original_sound(name);
             }
+            /* BEGIN B-ZONE bow-use-voice (load) */
+            if (i == 0) original_item_bow = load_original_sound("Item_5");
+            /* END B-ZONE bow-use-voice (load) */
             snprintf(name, sizeof name, "Player_Hit_%d", i);
             original_player_hit[i] = load_original_sound(name);
             snprintf(name, sizeof name, "Female_Hit_%d", i);
@@ -867,6 +875,14 @@ lean_obj_res terria_close(void) {
                 if (IsSoundValid(original_item_potion[i])) UnloadSound(original_item_potion[i]);
                 original_item_potion[i] = (Sound){0};
             }
+            /* BEGIN B-ZONE bow-use-voice (unload) */
+            if (i == 0) {
+                if (IsSoundValid(original_item_bow_instance)) UnloadSoundAlias(original_item_bow_instance);
+                original_item_bow_instance = (Sound){0};
+                if (IsSoundValid(original_item_bow)) UnloadSound(original_item_bow);
+                original_item_bow = (Sound){0};
+            }
+            /* END B-ZONE bow-use-voice (unload) */
             if (IsSoundValid(original_tile_dig[i])) UnloadSound(original_tile_dig[i]);
             original_tile_dig[i] = (Sound){0};
             if (IsSoundValid(original_tink[i])) UnloadSound(original_tink[i]);
@@ -1673,6 +1689,10 @@ lean_obj_res terria_original_tile_hit_sound(uint32_t type, uint32_t style,
         } else if (type == 2 && (style == 2 || style == 3) && variation == 0) {
             replace_original_voice(&original_item_potion_instances[style - 2],
                 original_item_potion[style - 2], volume, pan, pitch);
+        /* BEGIN B-ZONE bow-use-voice (dispatch) */
+        } else if (type == 2 && style == 5 && variation == 0) {
+            replace_original_voice(&original_item_bow_instance, original_item_bow, volume, pan, pitch);
+        /* END B-ZONE bow-use-voice (dispatch) */
         } else if (type == 2 && style >= 48 && style <= 50 && variation == style) {
             replace_original_voice(&original_snow_ice_instances[style - 48],
                 original_snow_ice[style - 48], volume, pan, pitch);

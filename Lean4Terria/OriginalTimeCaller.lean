@@ -78,6 +78,11 @@ structure Live where
 /-- An original callee performed by the caller on its own world `σ`. -/
 abbrev Callee (σ : Type) := Call → σ → Except String (σ × Receipt)
 
+/-- `NPC.SpawnOnPlayer(player, npcType)` performed by the caller on its world `σ` with the phase's own
+`Main.rand` (`state.world.random`): it returns the world and the generator exactly as the spawn left
+it, and the phase resumes with `.unit`. `.error` names a boss the caller does not own. -/
+abbrev BossCallee (σ : Type) := (player npcType : Nat) → UnifiedRandom → σ → Except String (σ × UnifiedRandom)
+
 structure Out (σ : Type) where
   state : State
   world : σ
@@ -204,8 +209,8 @@ private def mysticLogs (phase : OriginalWorldTimePhase.State) (live : Live) (rat
   throw "MysticLogFairiesEvent.TrySpawningFairies not ported"
 
 /-- One `Main.UpdateTime`. The caller passes its world and a callee handler for the coordinator's calls. -/
-def step {σ : Type} (state : State) (live : Live) (callee : Callee σ) (world : σ) :
-    Except String (Out σ) := do
+def step {σ : Type} (state : State) (live : Live) (callee : Callee σ) (world : σ)
+    (bossCallee : Option (BossCallee σ) := none) : Except String (Out σ) := do
   let phase := state.phase
   let entryTime := phase.world.clock.time
   -- IL_0000..03a7: rain / slime-rain prefix with the ENTRY rate; IL_03b6 UpdateTimeRate; clock addition
@@ -274,6 +279,18 @@ def step {σ : Type} (state : State) (live : Live) (callee : Callee σ) (world :
         -- does not read it) and its town table / priority are marked unknown
         townPriorityUnknown := true
         pure (Receipt.bestiary 0)
+      | .spawnOnPlayer player npcType =>
+        match bossCallee with
+        | some spawn => do
+          -- the spawn draws the phase's Main.rand: the generator it leaves is the phase's from here on
+          let (world', random) ← spawn player npcType after.world.random world
+          world := world'
+          after := { after with world := { after.world with random } }
+          pure Receipt.unit
+        | none => do
+          let (world', receipt) ← callee pending.call world
+          world := world'
+          pure receipt
       | call => do
         let (world', receipt) ← callee call world
         world := world'

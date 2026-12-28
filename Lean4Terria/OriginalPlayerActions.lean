@@ -155,6 +155,36 @@ def useBow {κ : Type} (bow : OriginalBowUse.Bow) (frame : OriginalBowUse.Frame)
       { output, pool, launched := none, unsupportedSpawn := some s }
   | none => { output, pool, launched := none, unsupportedSpawn := none }
 
+/-- `NewProjectile` for a bow spawn request (shared by the silent and the audible entry). -/
+private def placeBowSpawn {κ : Type} (output : OriginalBowUse.Output) (pool : OriginalProjectiles.Pool κ)
+    (myPlayer : Nat) : BowResult κ :=
+  match output.spawn with
+  | some s =>
+    if s.projectileType == OriginalPlayerArrows.typeId then
+      let (pool, arrow) := pool.launchArrow myPlayer s.launch
+      { output, pool, launched := some arrow, unsupportedSpawn := none }
+    else
+      let (pool, _) := pool.newUnowned myPlayer s.projectileType 1200
+      { output, pool, launched := none, unsupportedSpawn := some s }
+  | none => { output, pool, launched := none, unsupportedSpawn := none }
+
+/-- `useBow` with the use sound performed at its original place (BowUse v2 `itemCheckM`): `ItemCheck_StartActualUse`
+hands `PlaySound(Item_5, Center)` to `OriginalBowUse.playUseSound context`, which draws the pitch from the same
+`UpdatePlayers` stream between the per-frame `Next(3)` and the ammo rolls. Returns the resolved sound (none when not
+heard) or the channel's refusal (a use sound other than Item_5). With `context = none` this is `useBow`. -/
+def useBowAudible {κ : Type} (context : Option OriginalTileHitEffects.Context) (bow : OriginalBowUse.Bow)
+    (frame : OriginalBowUse.Frame) (state : OriginalBowUse.State) (random : UnifiedRandom)
+    (pool : OriginalProjectiles.Pool κ) (myPlayer : Nat) :
+    Except String (BowResult κ × Option OriginalStarterMelee.NpcSound) := do
+  let some context := context | return (useBow bow frame state random pool myPlayer, none)
+  let play (sound : OriginalBowUse.UseSound) (random : UnifiedRandom) :
+      StateT (Option OriginalStarterMelee.NpcSound) (Except String) UnifiedRandom := do
+    let (played, random) ← liftM (OriginalBowUse.playUseSound context sound random : Except String _)
+    set played
+    pure random
+  let (output, played) ← (OriginalBowUse.itemCheckM bow frame state random play).run none
+  return (placeBowSpawn output pool myPlayer, played)
+
 /-! ## Buff potions (`OriginalPotionBuffs`, source fe544dcc…) -/
 
 /-- The buff part of `Player.Update` that runs every frame whatever is held: `ResetEffects` (hitbox resize, stats
@@ -187,6 +217,45 @@ def buffFrame (p : OriginalPotionBuffs.Player) (controlUseItem : Bool) :
   let u ← buffUpdate p
   let after ← useBuffPotion p u controlUseItem
   return (after, { stats := u.stats, lights := u.lights, slotsAfterUpdate := u.slotsAfterUpdate, slotsAfterCleanup := u.slots })
+
+/-- The potion part of `UpdateBuffs` on the session's ONE set of buff slots (B2, S06). The session's own
+`Health.updateBuffs` keeps the single decrement, its flags (Cursed, On Fire!, Honey) and the expiry loop; this
+computes, on the same pre-decrement slots and in slot order, the effect branches of the live buffs the leaf
+transcribes (`OriginalPotionBuffs.effectBuffs`) on top of `ResetEffects` (`Stats.reset`), then the luck sync and the
+lava-opacity tail — exactly `OriginalPotionBuffs.updateBuffs` restricted to those types (an effect branch depends only
+on the type). Buffs outside `effectBuffs` stay with their own owners (candles, Potion Sickness, mana heat, …). -/
+def potionEffects (body : OriginalPotionBuffs.Body) (slots : OriginalCandleBuffs.Slots)
+    (previous : OriginalPotionBuffs.Stats) : OriginalPotionBuffs.Stats × Array OriginalPotionBuffs.Light := Id.run do
+  let mut s := previous.reset
+  let mut lights : Array OriginalPotionBuffs.Light := #[]
+  for i in [:min slots.types.size slots.times.size] do
+    let type := slots.types[i]!
+    if type > 0 && slots.times[i]! > 0 && OriginalPotionBuffs.effectBuffs.contains type then
+      match OriginalPotionBuffs.applyEffect body type s lights with
+      | .ok (s', l') => s := s'; lights := l'
+      | .error _ => pure ()  -- unreachable: every effectBuffs type has a branch
+  if s.luckPotion != s.oldLuckPotion then s := { s with luckNeedsSync := true, oldLuckPotion := s.luckPotion }
+  if s.lavaOpacity < 1 then
+    s := { s with lavaOpacity := s.lavaOpacity + Float32.ofBits 0x3D23D70A }
+    if s.lavaOpacity > 1 then s := { s with lavaOpacity := 1 }
+  return (s, lights)
+
+/-- Potion effects computed this update that no session consumer reads yet (reported, never dropped silently).
+Consumed: `lifeRegen` (UpdateLifeRegen), `nightVision` (lighting decay), the Shine light (`AddLight`), `immuneOnFire`
+(immunity loop), `manaRegenBuff` (the session reads buff 6), `noItems`/`cursed`/`onFire` (also the session's own
+flags), `pickSpeed` (iron/gold/nightmare pickaxes), `archery`/`arrowDamage` (the bow). -/
+def potionEffectBoundaries (s : OriginalPotionBuffs.Stats) : Array String :=
+  let one : Float32 := 1
+  let flags : Array (Bool × String) := #[
+    (s.statDefense != 0, "statDefense (Ironskin)"), (s.moveSpeed.toBits != one.toBits, "moveSpeed (Swiftness)"),
+    (s.magicDamage.toBits != one.toBits, "magicDamage (Magic Power)"), (s.thorns != 0, "thorns (Thorns)"),
+    (s.lavaImmune || s.fireWalk, "lavaImmune/fireWalk (Obsidian Skin)"), (s.gills, "gills (Gills)"),
+    (s.slowFall, "slowFall (Featherfall)"), (s.findTreasure, "findTreasure (Spelunker)"),
+    (s.invis, "invis (Invisibility)"), (s.enemySpawns, "enemySpawns (Battle)"),
+    (s.waterWalk, "waterWalk (Water Walking)"), (s.detectCreature, "detectCreature (Hunter)"),
+    (s.gravControl, "gravControl (Gravitation)"), (s.ignoreWater || s.accFlipper, "ignoreWater/accFlipper (Flipper)")]
+  flags.filterMap fun (on, name) =>
+    if on then some s!"potion buff {name}: computed by UpdateBuffs, no consumer in the session yet" else none
 
 /-! ## Quick heal / quick mana -/
 
