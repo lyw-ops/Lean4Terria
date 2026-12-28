@@ -33,6 +33,7 @@ import Lean4Terria.OriginalLightingRuntime.Statics
 -- END B-ZONE lighting-import
 -- BEGIN B-ZONE actions-import (S02)
 import Lean4Terria.OriginalPlayerActions
+import Lean4Terria.OriginalPlayerActions.BossSpawners
 -- END B-ZONE actions-import
 import Lean4Terria.OriginalSelectedItemState
 import Lean4Terria.OriginalSpawn
@@ -43,6 +44,8 @@ import Lean4Terria.OriginalWallWork
 import Lean4Terria.OriginalWorldItemLiquid
 import Lean4Terria.OriginalLuck
 import Lean4Terria.OriginalTorchLuck
+import Lean4Terria.OriginalTownNpcSpawn
+import Lean4Terria.OriginalWiringSwitches
 
 namespace Lean4Terria.OriginalSession
 
@@ -181,6 +184,17 @@ structure State where
   /-- `WorldGen`'s room-check statics, persisted between `QuickFindHome` calls (`none`: as after
   `WorldGen..cctor`, which the survey showed is also their state after load). -/
   housingRoom : Option OriginalHousing.RoomState := none
+  /-- `WorldGen.UpdateWorld`'s town-NPC parts the session cannot run (their `Main.rand` is the `UpdateWorldGen` stream,
+  which the untranscribed random tile updates also draw from), each named once and never dropped silently
+  (`State.updateWorldGenTown`). -/
+  worldGenBoundaries : Array String := #[]
+  /-- This update's `Wiring.HitSwitch` Mech sounds (`PlaySound(28, x·16, y·16)`), resolved on the UpdatePlayers stream. -/
+  switchSounds : Array OriginalTileHitEffects.PlayedSound := #[]
+  /-- Whether the previous Mech (type 28) instance is still playing (the audio backend's fact; false when unknown). -/
+  mechPlaying : Bool := false
+  /-- Lever / switch presses the session could not run (`OriginalWiringSwitches.unsupported`, liquid or block reframing
+  requests without an owner), each named once and never dropped silently. -/
+  wiringBoundaries : Array String := #[]
   /-- Torch luck: the counters and remembered centre of `TryRecalculatingTorchLuck`. -/
   torchLuck : OriginalTorchLuck.State := {}
   /-- `Player.usedGalaxyPearl`, from the character file. -/
@@ -260,7 +274,21 @@ structure State where
   /-- `Player.revolverCritChanceBonus` (ItemCheck IL_02f4 lowers it on a `Next(3) == 0` for every
   non-Revolver held item the bow path runs); `Player..ctor` leaves 0. -/
   revolverCritChanceBonus : Int := 0
+  /-- B2 (S03): this update's resolved bow use sounds (Item_5, `OriginalBowUse.playUseSound`), in call order. -/
+  bowUseSounds : Array OriginalStarterMelee.NpcSound := #[]
   -- END B-ZONE projectiles-state
+  -- BEGIN B-ZONE potionbuffs-state (S06): opened by main A2 (2026-11-20), empty. Fields B's buff potions
+  -- need beside `health.buffType/buffTime` (the ONE set of 44 buff slots shared with HealingPotions /
+  -- CandleBuffs: do not keep a second copy), e.g. the leaf's Stats / Use records. Defaults = Player..ctor.
+  /-- B2 (S06): the `Player` fields `ResetEffects` + the transcribed `UpdateBuffs` branches wrote in the latest
+  update (`OriginalPlayerActions.potionEffects`); `lavaOpacity` / `oldLuckPotion` persist as natively. -/
+  potionStats : OriginalPotionBuffs.Stats := {}
+  /-- B2 (S06): this update's `UpdateBuffs` `Lighting.AddLight` requests (Shine), in call order. -/
+  potionLights : Array OriginalPotionBuffs.Light := #[]
+  /-- B2 (S06): a buff potion was being drunk in the latest update (its `ItemCheck_EmitDrinkParticles` draws are
+  a declared boundary, see `State.useBuffPotionItem`). -/
+  potionDrinking : Bool := false
+  -- END B-ZONE potionbuffs-state
   /-- `Main.renderNow`. -/
   renderNow : Bool := false
   /-- `DoUpdateInWorld_Inner` calls since the world was entered (`GameUpdateCount - 65536`). -/
@@ -393,6 +421,10 @@ def State.equipmentBoundaries (state : State) : Array String := Id.run do
   -- armor is an unverified coverage hole (Root: effects-minion-crit)
   if e.rangedCrit != 4 then
     out := out.push s!"rangedCrit {e.rangedCrit}: from the equipment, used by arrows, not covered natively (effects-minion-crit)"
+  -- B2 (S06): potion effects without a consumer, and the undrawn drink particles while drinking
+  out := out ++ OriginalPlayerActions.potionEffectBoundaries state.potionStats
+  if state.potionDrinking then
+    out := out.push "buff potion drink particles (ItemCheck_EmitDrinkParticles, Main.rand) not modelled"
   -- END B-ZONE weapons-ranged-crit
   return out
 
@@ -896,6 +928,38 @@ def State.dayTime (state : State) : Bool :=
 def State.downedSkeletron (state : State) : Bool :=
   state.terrain.header.downedSkeletron || state.combat.skeletronDefeated
 
+/-- `NPC.downedBoss1`: as loaded, or set by an Eye of Cthulhu kill in this session. -/
+def State.downedEye (state : State) : Bool :=
+  state.terrain.header.downedEye || state.combat.eyeDefeated
+
+/-- The Eye of Cthulhu leaf's world facts for this update (`OriginalCombat.EyeWorld`). The 19 global drop
+rules are quiet only outside hard mode and slime rain with a known season that is neither Halloween nor
+Christmas. `Player.scope` is not tracked: an equipped Rifle / Sniper / Recon Scope makes it unknown. -/
+private def State.eyeFacts (state : State) (selected : Nat) : OriginalCombat.EyeWorld :=
+  let header := state.terrain.header
+  let slimeRain : Bool := (state.forest.map fun f => decide (f.slimeRainTime > 0)).getD (decide (header.slimeRainTime > 0))
+  let season := state.forest.bind (·.season)
+  let scopeWorn := (List.range' 3 7).any fun k =>
+    (state.equipment.armor[k]?.map fun slot => !slot.isAir && #[1300, 1858, 4005].contains slot.item.toNat).getD false
+  { crimson := header.crimson, downedBoss1 := header.downedEye, remixWorld := header.remixWorld
+    quietGlobals := !header.hardMode && !slimeRain && season.any (fun (halloween, xmas) => !halloween && !xmas)
+    heldItem := ((state.equipped selected).map (fun (stack : OriginalItems.Stack) => stack.item.toNat)).getD 0
+    scope := if scopeWorn then none else some false }
+
+/-- A's typed slot owner for a boss summon (S08, the Suspicious Looking Eye, item 43): lands the
+`OriginalEyeOfCthulhu.SpawnResult` that `useSummonItem` / `spawnOnPlayer` returned — the Eye in its slot
+with `spawnSlotProtected[slot] = 2` (`OriginalCombat.State.setActor`), the "has awoken!" line in
+`combat.bossChats` (its `Main.NewText` MenuTick is one pending `SoundStyle` sample of the item phase) — and,
+with `clearsSpawnEye` (`SummonResult.clearsSpawnEye`), `WorldGen.spawnEye := false` in the time phase.
+The caller writes `spawn.random` back to the stream it passed (the item phase's `Main.rand`), plays the
+roar request at its call site and applies the item time itself. -/
+def State.placeEyeOfCthulhu (state : State) (spawn : OriginalEyeOfCthulhu.SpawnResult)
+    (clearsSpawnEye : Bool := false) : State :=
+  let combat := state.combat.placeEye spawn
+  let forest := if !clearsSpawnEye then state.forest else state.forest.map fun forest =>
+    { forest with timeCaller := forest.timeCaller.map fun tc => { tc with phase := { tc.phase with spawnEye := false } } }
+  { state with combat, forest, pendingStyleSamples := state.pendingStyleSamples + spawn.chats.size }
+
 private def residentRecord (n : OriginalForestGuide.Resident) : OriginalWorld.SavedTownNpc :=
   { typeId := n.kind.typeId, name := n.name, position := (n.position.x, n.position.y)
     homeless := n.homeless, homeTile := n.homeTile, variation := n.variation
@@ -1247,6 +1311,15 @@ private def State.usePickaxe (state : State) (pick : OriginalMiningTools.Pickaxe
   let some tileTarget := tileTarget
     | return stop state "no Player.tileTargetX/Y (neither a target cell nor a cursor position)"
   let state := state.emitToolSwing (state.itemUse.willStart held)
+  -- B2 (S06): ResetEffects 1f, UpdateBuffs Mining −0.25f, then UpdateEquips' terms: exact when only one side moved it
+  let one : Float32 := 1
+  let equipPick := (state.equipmentEffects.map (·.pickSpeed)).getD 1
+  let potionPick := state.potionStats.pickSpeed
+  let pickSpeed := if potionPick.toBits == one.toBits then equipPick
+    else if equipPick.toBits == one.toBits then potionPick
+    else one
+  if potionPick.toBits != one.toBits && equipPick.toBits != one.toBits then
+    return stop state "Mining potion with equipment pickSpeed: the float order of the terms is not tracked"
   let header := state.terrain.header
   let rules : OriginalMiningTools.Rules := {
     maxTilesX := header.width, maxTilesY := header.height, worldSurface := header.surface
@@ -1258,7 +1331,7 @@ private def State.usePickaxe (state : State) (pick : OriginalMiningTools.Pickaxe
   let input : OriginalPlayerActions.PickaxeInput := {
     timing := state.itemUse, held, poundRelease := state.poundRelease
     position := body.position, width := body.width, height := body.height
-    pickSpeed := (state.equipmentEffects.map (·.pickSpeed)).getD 1
+    pickSpeed := pickSpeed
     noBuilding := false, target := tileTarget }
   let leafState : OriginalMiningTools.State := {
     terrain := state.trackTerrain, items := state.worldItems, random := state.itemRandom
@@ -1289,6 +1362,170 @@ private def State.usePickaxe (state : State) (pick : OriginalMiningTools.Pickaxe
 -- END B-ZONE actions-pickaxe
 
 -- BEGIN B-ZONE projectiles-bow (S03)
+/-- `LegacySoundPlayer.PlaySound(2, x, y, style)` for the potion use sounds (Item2 / Item3): the same gates
+and volume/pan as the verified swing (`OriginalItemUseSound.playSwing`), no voice choice (that is style 1
+only, IL_04ab), then the ordinary pitch sample `Next(-6, 7) * 0.01` (IL_0738..074b). Styles with their own
+volume / pitch branches are refused by the caller. -/
+private def playPotionSound (style : Nat) (x y : Int) (context : OriginalTileHitEffects.Context)
+    (random : UnifiedRandom) : Option OriginalTileHitEffects.PlayedSound × UnifiedRandom := Id.run do
+  if context.dedicatedServer || !context.audioSupported || context.soundVolume == 0 then
+    return (none, random)
+  let global := x == -1 || y == -1
+  if !global && (context.generating || context.netMode == 2) then return (none, random)
+  let offset : OriginalCollision.Vector := ⟨single x - context.cameraCenter.x, single y - context.cameraCenter.y⟩
+  let distance := Float32.sqrt (offset.x * offset.x + offset.y * offset.y)
+  if !global && !(distance < context.attenuationDistance) then return (none, random)
+  let clamp (lo hi v : Float32) : Float32 := if v < lo then lo else if v > hi then hi else v
+  let pan := if global then 0 else clamp (-1) 1 (offset.x / (context.maxWorldViewWidth * 0.5))
+  let volume := if global then 1 else 1 - distance / context.attenuationDistance
+  let volume := min 1 (clamp 0 1 volume * context.soundVolume)
+  if !(volume > 0) then return (none, random)
+  let (pitch, random) := random.next (-6) 7
+  return (some { request := { typeId := 2, x, y, style }, variation := 0, volume, pan
+                 pitch := clamp (-1) 1 (single pitch * 0.01) }, random)
+
+/-- B2 (S06): `Player.ItemCheck` with an ordinary buff potion in the selected slot, through the released
+`OriginalPotionBuffs.itemCheck` on the session's ONE set of buff slots (`health.buffType/buffTime`, after this
+update's UpdateBuffs, expiry and immunity loops). The use state is the session's `itemUse` + release latch
+(`priorRelease`) + `lastItemUseAttemptSuccess`; `noItems` = the session's Cursed flag or the potion stats'.
+`ItemCheck_StartActualUse` → `PlaySound(item.UseSound = Item_3, Center)`: one `SoundStyle._random` sample, and an
+audible call draws its pitch from this stream (`playPotionSound`), before the use frame's own effects. The consumed
+potion (stack − 1, air at 0) is written back to the slot it was read from.
+Declared (BOUNDARY, reported by `equipmentBoundaries`): `reuseDelay` 0, `altFunctionUse` 0, `pendingItemReuse` false,
+`deadCellsPotionStation` false (ResetEffects clears it); `UseSound` Item_3 is the `SetDefaults` value of every potion in
+`potionItem?` (read from the decompiled SetDefaults, not natively recorded); `ItemCheck_EmitDrinkParticles`
+(5 `Main.rand` draws + `NewDustPerfect` per animating frame, `MouthPosition`, `DrinkParticleColors`) is not modelled;
+the per-call `Main.rand.Next(3)` of IL_0290/02f4 is A's `otherItemRevolverDecay` in `updatePlayer` (drawn for every
+held item but the Revolver; B3 entry replay: this path adds no draw beyond an empty hand). An `OutOfScope` stops the
+update. -/
+private def State.useBuffPotionItem (state : State) (selected : Nat) (stack : OriginalItems.Stack)
+    (_held priorRelease : Bool) : State := Id.run do
+  let stop (state : State) (why : String) : State := { state with combat := { state.combat with
+      npcBoundary := state.combat.npcBoundary.or (some (0, s!"buff potion {stack.item}: {why}")) } }
+  let stats := state.potionStats
+  -- B3: ItemCheck's start gate stops at Cursed (noItems) and at HasBufferedChange (IL_0451..0488); the leaf
+  -- applies it itself, so it gets the raw press: the caller's `held` is already gated (no target, Cursed with
+  -- animation ≤ 1), while `combat.use.releaseUseItem = !mayUse` was written just before this ItemCheck. A Cursed
+  -- press natively still writes releaseUseItem = false and lastItemUseAttemptSuccess = false (entry replay, B3).
+  let control := !state.combat.use.releaseUseItem
+  let noItems := state.health.noItems || stats.noItems || (state.selectionLive && state.selection.hasBuffered)
+  let ctx : OriginalPotionBuffs.AddContext := { buffImmune := fun t => t == OriginalPotionBuffs.onFire && stats.immuneOnFire }
+  let timing := state.itemUse
+  let use : OriginalPotionBuffs.Use := {
+    itemAnimation := timing.itemAnimation, itemAnimationMax := timing.itemAnimationMax
+    itemTime := timing.itemTime, itemTimeMax := timing.itemTimeMax
+    controlUseItem := control, releaseUseItem := priorRelease
+    lastItemUseAttemptSuccess := state.lastItemUseAttemptSuccess }
+  let heldItem : OriginalPotionBuffs.Held := { type := stack.item.toNat, stack := stack.count }
+  let slots : OriginalCandleBuffs.Slots := { types := state.health.buffType, times := state.health.buffTime }
+  let (u, after, slots) ← match OriginalPotionBuffs.itemCheck ctx noItems use heldItem slots with
+    | .ok r => pure r
+    | .error e => return stop state (reprStr e)
+  -- the start of a use (IL_0451, reuseDelay 0): ItemCheck_StartActualUse plays the use sound
+  let started := control && priorRelease && timing.itemAnimation == 0 && !noItems
+  let mut state := state
+  if started then
+    if let some effects := state.tileHitEffects then
+      if !effects.context.dedicatedServer then
+        let body := state.player.body
+        let cx := (body.position.x + single body.width / 2).toInt32.toInt
+        let cy := (body.position.y + single body.height / 2).toInt32.toInt
+        let (played, itemRandom) := playPotionSound 3 cx cy effects.context state.itemRandom
+        state := { state with itemRandom, pendingStyleSamples := state.pendingStyleSamples + 1
+                              quickSoundRequests := state.quickSoundRequests.push { typeId := 2, x := cx, y := cy, style := 3 }
+                              quickSounds := state.quickSounds ++ played.toArray }
+  -- write the potion back where it was read (the cursor when a headless driver holds it there)
+  let back : Option OriginalItems.Stack := if after.isAir then none else some { stack with count := after.stack.toNat }
+  let index := state.heldIndex selected
+  state := if index == 58 then { state with mouseItem := back }
+    else state.setCarriedItems (state.carriedItems.set! index back)
+  return { state with
+    health := { state.health with buffType := slots.types, buffTime := slots.times }
+    itemUse := { itemAnimation := u.itemAnimation.toNat, itemAnimationMax := u.itemAnimationMax.toNat
+                 itemTime := u.itemTime.toNat, itemTimeMax := u.itemTimeMax.toNat }
+    lastItemUseAttemptSuccess := u.lastItemUseAttemptSuccess
+    potionDrinking := u.itemAnimation > 0
+    combat := { state.combat with use := { state.combat.use with releaseUseItem := u.releaseUseItem } } }
+
+/-- B2 (S08): `Player.ItemCheck` with the Suspicious Looking Eye (43: useStyle 4, useAnimation = useTime = 45,
+consumable, no autoReuse, no UseSound) through `OriginalPlayerActions.BossSpawners.useSuspiciousEye`, the recipe the
+released `OriginalEyeOfCthulhu` verified: `SummonItemCheck` gates the start (`ItemCheck_CheckCanUse_Inner`; an active
+Eye refuses it, nothing is consumed); the generic animation / item-time countdown; at `ItemTimeIsZero &&
+itemAnimation > 0` the item-43 branch — by day nothing (no item time, nothing consumed), by night the roar, the
+spawn, `spawnEye = false`, `ApplyItemTime` 45 and the generic consumption (`itemTime == itemTimeMax`).
+B3: the night branch runs the same `useSuspiciousEye` on A's `combat.eyeEnv` (this frame's `itemAnimation`) and
+`eyeSpawnTiles`, and lands the result through A's `State.placeEyeOfCthulhu` (slot with `spawnSlotProtected = 2`,
+the "has awoken" chat and its MenuTick sample, `spawnEye := false`); `spawn.random` goes back to the item stream.
+BOUNDARY (stops the update): every NPC slot from 1 in use (`CanBeReplacedByOtherNPCs` unknown, as A's dusk spawn);
+an AUDIBLE roar `PlaySound(15, x, y, 0)` — no checked backend for its voice/pitch draw (silent hosts: identity, as
+the leaf's native cases). Declared: `reuseDelay` 0,
+`pendingItemReuse` false; the per-call `Main.rand.Next(3)` is A's `otherItemRevolverDecay` (B3 entry replay: the day /
+refused use adds no draw beyond an empty hand). -/
+private def State.useSuspiciousEyeItem (state : State) (selected : Nat) (stack : OriginalItems.Stack)
+    (held priorRelease : Bool) : State := Id.run do
+  let stop (state : State) (why : String) : State := { state with combat := { state.combat with
+      npcBoundary := state.combat.npcBoundary.or (some (0, s!"Suspicious Looking Eye: {why}")) } }
+  let activeTypes := state.combat.actors.filterMap fun (a : OriginalCombat.Actor) =>
+    if a.active then some a.typeId.toNat else none
+  let gate := OriginalEyeOfCthulhu.summonItemCheck activeTypes
+  let noItems := state.health.noItems || state.potionStats.noItems
+  let t := state.itemUse
+  let mut anim := t.itemAnimation
+  let mut animMax := if t.itemAnimation == 0 then 0 else t.itemAnimationMax
+  let mut time := t.itemTime
+  let mut timeMax := t.itemTimeMax
+  let mut last := state.lastItemUseAttemptSuccess
+  -- IL_0451: start (ItemCheck_TryStartUse: !noItems and CheckCanUse's SummonItemCheck)
+  if held && priorRelease && anim == 0 then
+    let canUse := !noItems && gate
+    last := canUse
+    if canUse then
+      anim := OriginalPlayerActions.BossSpawners.suspiciousEyeUseTime
+      animMax := anim
+  if anim > 0 then anim := anim - 1                       -- IL_071b
+  if time > 0 then time := time - 1                       -- IL_07ce
+  let mut count := stack.count
+  let mut state := state
+  if time == 0 && anim > 0 then                           -- ItemCheck_UseBossSpawners
+    if !state.dayTime then
+      -- B3 (S08 night): the roar, NPC.SpawnOnPlayer(plr, 4), spawnEye = false, ApplyItemTime 45
+      let audible := match state.tileHitEffects with
+        | some effects => !effects.context.dedicatedServer && effects.context.audioSupported &&
+            effects.context.soundVolume != 0
+        | none => false
+      if audible then
+        return stop state "audible roar PlaySound(15, x, y, 0): no checked backend for its voice / pitch draw"
+      if state.combat.eyeSlotsFull 1 then
+        return stop state "NPC.SpawnOnPlayer(4): every NPC slot from 1 is in use (CanBeReplacedByOtherNPCs not known)"
+      let grid := Grid.ofTerrain state.terrain OriginalTileRules.collision
+      match state.combat.eyeEnv grid false state.player.body state.health.dead anim with
+      | .error why => return stop state why
+      | .ok env =>
+        let u := OriginalPlayerActions.BossSpawners.useSuspiciousEye env (OriginalCombat.eyeSpawnTiles grid) 0
+          activeTypes state.itemRandom
+        if let some t := u.itemTime then time := t; timeMax := t
+        state := { state.placeEyeOfCthulhu u.spawn u.clearsSpawnEye with itemRandom := u.spawn.random }
+    else
+      -- by day: `useSummonItem` returns before reading the world (no item time, no draw)
+      let env : OriginalEyeOfCthulhu.Env := { players := #[], isDay := true, worldWidth := 0, worldHeight := 0
+                                              slots := { inUse := fun _ => true } }
+      let u := OriginalPlayerActions.BossSpawners.useSuspiciousEye env { nactiveSolid := fun _ _ => true } 0
+        activeTypes state.itemRandom
+      if let some t := u.itemTime then time := t; timeMax := t
+      state := { state with itemRandom := u.spawn.random }
+  -- IL_188a: consumption when ApplyItemTime ran this frame
+  if timeMax != 0 && time == timeMax && time > 0 then
+    if count > 0 then count := count - 1
+    if count == 0 then time := anim
+  let back : Option OriginalItems.Stack := if count == 0 then none else some { stack with count }
+  let index := state.heldIndex selected
+  state := if index == 58 then { state with mouseItem := back }
+    else state.setCarriedItems (state.carriedItems.set! index back)
+  return { state with
+    itemUse := { itemAnimation := anim, itemAnimationMax := animMax, itemTime := time, itemTimeMax := timeMax }
+    lastItemUseAttemptSuccess := last
+    combat := { state.combat with use := { state.combat.use with releaseUseItem := !held } } }
+
 /-- `Player.ItemCheck` with a bow: `OriginalPlayerActions.useBow` (the released `OriginalBowUse.itemCheck` on the
 UpdatePlayers stream, then the same frame's `NewProjectile` into the session's pool). The launched Wooden Arrow is
 re-entered in its slot as `OriginalCombat.Projectile.woodenArrow` (slot and generation as allocated), so it updates
@@ -1318,12 +1555,19 @@ private def State.useBowItem (state : State) (bow : OriginalBowUse.Bow) (stack :
     | none => {}
   let live (id : Nat) := (state.health.buffType.zip state.health.buffTime).any fun (b, t) => b == id && t > 0
   let body := state.player.body
+  -- B2 (S06): Archery's `arrowDamage *= 1.1f` (UpdateBuffs) before the equipment's multipliers
+  let one : Float32 := 1
+  let stats := (state.equipmentEffects.map OriginalWeaponStats.Stats.ofEffects).getD {}
+  let potionArrow := state.potionStats.arrowDamage
+  if potionArrow.toBits != one.toBits && stats.arrowDamage.toBits != one.toBits then
+    return stop state "Archery potion with equipment arrowDamage: the float order of the factors is not tracked"
+  let stats := if potionArrow.toBits != one.toBits then { stats with arrowDamage := potionArrow } else stats
   let frame : OriginalBowUse.Frame := {
     controlUseItem := held, ccd := live 47 || live 353 || live 149 || live 156
     mouseX := (mx - view.position.x).toInt32.toInt, mouseY := (my - view.position.y).toInt32.toInt
     screenPosition := view.position, screenHeight := view.height
     position := body.position, width := body.width, height := body.height, gfxOffY := body.gfxOffY, gravDir := 1
-    stats := (state.equipmentEffects.map OriginalWeaponStats.Stats.ofEffects).getD {}, flags := {} }
+    stats := stats, flags := { archery := state.potionStats.archery } }
   let timing := state.itemUse
   let leafState : OriginalBowUse.State := {
     itemAnimation := timing.itemAnimation, itemAnimationMax := timing.itemAnimationMax
@@ -1333,7 +1577,13 @@ private def State.useBowItem (state : State) (bow : OriginalBowUse.Bow) (stack :
     direction := state.player.direction, itemRotation := state.combat.use.itemRotation
     revolverCritChanceBonus := state.revolverCritChanceBonus
     inventory := (state.carriedItems.map slotOf).push (slotOf state.mouseItem) }
-  let result := OriginalPlayerActions.useBow bow frame leafState state.itemRandom state.combat.projectiles 0
+  -- B2 (S03): the use sound at its original place (BowUse v2 itemCheckM + playUseSound): an audible Item_5
+  -- draws its pitch from this stream between the per-frame Next(3) and the ammo rolls.
+  let audio := (state.tileHitEffects.map (·.context)).filter (!·.dedicatedServer)
+  let (result, bowSound) ← match OriginalPlayerActions.useBowAudible audio bow frame leafState state.itemRandom
+      state.combat.projectiles 0 with
+    | .ok r => pure r
+    | .error why => return stop state s!"use sound: {why}"
   let out := result.output.state
   -- the launched arrow joins the one loop as a session projectile kind (same slot, same generation)
   let mut combat := { state.combat with projectiles := result.pool }
@@ -1357,15 +1607,11 @@ private def State.useBowItem (state : State) (bow : OriginalBowUse.Bow) (stack :
   let state := match result.unsupportedSpawn with
     | some spawn => stop state s!"NewProjectile type {spawn.projectileType} (ammo {spawn.usedAmmoItemId}) has no owner"
     | none => state
-  -- ItemCheck_StartActualUse: PlaySound(item.UseSound) (LegacySoundStyle Item5): one SoundStyle._random sample;
-  -- an audible type-2 call also samples Main.rand for its pitch between the leaf's own draws
-  if result.output.useSound then
-    if let some effects := state.tileHitEffects then
-      if !effects.context.dedicatedServer then
-        let state := { state with pendingStyleSamples := state.pendingStyleSamples + 1 }
-        if effects.context.audioSupported && effects.context.soundVolume != 0 then
-          return stop state "audible use sound: its Main.rand pitch sample is not interleaved with the leaf's draws"
-        return state
+  -- ItemCheck_StartActualUse: PlaySound(item.UseSound) (LegacySoundStyle Item5): one SoundStyle._random sample
+  -- per call, heard or not; the pitch (if heard) was already drawn inside useBowAudible at its native place.
+  if result.output.useSound && audio.isSome then
+    return { state with pendingStyleSamples := state.pendingStyleSamples + 1
+                        bowUseSounds := state.bowUseSounds ++ bowSound.toArray }
   return state
 -- END B-ZONE projectiles-bow
 
@@ -1374,6 +1620,10 @@ private def State.useSelected (state : State) (selected : Nat)
     (priorRelease : Bool := false) (viewport : Option OriginalForestGuideArrow.Viewport := none) : State := Id.run do
   let pressed := held && !state.wallUseHeld
   let state := { state with wallUseHeld := held }
+  -- BEGIN B-ZONE potionbuffs-air (S06): opened by main A2 (2026-11-20), empty. ItemCheck with an EMPTY
+  -- hand (`state.equipped selected = none`) → `OriginalPlayerActions.useBuffPotion` (held air). Return
+  -- from here when it handles the frame; otherwise fall through to the empty-hand advance below.
+  -- END B-ZONE potionbuffs-air
   let some stack := state.equipped selected
     | return { state with itemUse := state.itemUse.advance false 0 false }
   if OriginalLiquidBuckets.isBucket stack.item then
@@ -1389,6 +1639,20 @@ private def State.useSelected (state : State) (selected : Nat)
   if let .bow bow := OriginalPlayerActions.actionOf stack.item.toNat then
     return state.useBowItem bow stack held priorRelease mouse viewport
   -- END B-ZONE projectiles-dispatch
+  -- BEGIN B-ZONE potionbuffs-dispatch (S06): opened by main A2 (2026-11-20), empty.
+  -- `actionOf stack.item = .buffPotion _` → `OriginalPlayerActions.useBuffPotion` (ItemCheck position);
+  -- write the leaf's player back into `health.buffType/buffTime` and the consumed slot; OutOfScope → boundary.
+  if let .buffPotion _ := OriginalPlayerActions.actionOf stack.item.toNat then
+    return state.useBuffPotionItem selected stack held priorRelease
+  -- END B-ZONE potionbuffs-dispatch
+  -- BEGIN B-ZONE bossspawner-dispatch (S08): opened by main A2 (2026-11-20), empty.
+  -- `actionOf stack.item = .bossSpawner 43` → `OriginalPlayerActions.BossSpawners.useSuspiciousEye`
+  -- (SummonItemCheck gate at CheckCanUse, then the use at ItemTimeIsZero && itemAnimation > 0, itemTime 45
+  -- through the generic consume). Hand a spawned eye to A's slot owner `State.placeEyeOfCthulhu`
+  -- (protected = 2, chat line, `spawnEye := false` via `clearsSpawnEye`); sounds at their call site.
+  if let .bossSpawner 43 := OriginalPlayerActions.actionOf stack.item.toNat then
+    return state.useSuspiciousEyeItem selected stack held priorRelease
+  -- END B-ZONE bossspawner-dispatch
   if stack.item == OriginalItems.copperPickaxe then
     let state := state.emitToolSwing (state.itemUse.willStart held)
     let used := (state.useCopperPick held target).1
@@ -1618,7 +1882,7 @@ private def State.lootContext (state : State) (grid : Grid) : OriginalCombat.Loo
     luck := state.luck
     -- `NPC.downedBoss1 && Skyblock.noAltars`: false before the Eye; after it the altar scan
     -- (`Skyblock.Calculate`, tile 26) is not tracked.
-    eyeDefeatedNoAltars := if state.terrain.header.downedEye then none else some false }
+    eyeDefeatedNoAltars := if state.downedEye then none else some false }
 
 -- BEGIN B-ZONE projectiles-slot (S03)
 /-- One `Projectile.Update` of slot `index` (the body of the former per-kind loop): a gravestone lands
@@ -1787,7 +2051,8 @@ def State.lightingGlobals (state : State) (draw : LightingDraw) (tileColor : Ori
     echoMonolith := false
     canSeeInvisibleBlocks := some false
     localPlayerBlind := false
-    decay := { waterStyle := draw.waterStyle, nightVision := false, blind := false, blackout := false
+    -- B2 (S06): Night Owl's `nightVision` as the latest UpdateBuffs left it (no equipment sets it)
+    decay := { waterStyle := draw.waterStyle, nightVision := state.potionStats.nightVision, blind := false, blackout := false
                headcovered := false, airLightDecay := 1, solidLightDecay := 1 }
     -- Hooks.OnWorldLoad sets GameUpdateCount to 65536; DoUpdateInWorld_Inner increments it.
     gameUpdateCount := (65536 + state.updateCount).toUInt32
@@ -2111,6 +2376,49 @@ private def State.emitHeldItemLight (state : State) (selected : Nat)
     heldItemLights := state.heldItemLights ++ out.light.toArray
     combat := { state.combat with guideDust := state.combat.guideDust ++ out.dust } }
 
+/-- `TileInteractionsMouseOver` / `TileInteractionsUse` (IL_0204..0283) for a Lever (132) or Switch (136) at the tile
+target, after the candle leaf's `look` has set the attempt and release flags: hover (`noThrow = 2`, icon 513 / 538), and
+on a fresh right click `Wiring.HitSwitch(x, y)` through `OriginalWiringSwitches` on the UpdatePlayers stream, then
+`tileInteractionHappened` (IL_2911). `SendData(59)` is a no-op in single player. -/
+private def State.useSwitch (state : State) (client : ClientInput) (point : OriginalCandleInteraction.Point) :
+    State := Id.run do
+  if client.bestiaryReferenceEqual || point.x < 0 || point.y < 0 then return state
+  if !OriginalCandleInteraction.inReach state.player.body point then return state
+  let some tile := state.terrain.tile? point.x.toNat point.y.toNat | return state
+  let some id := tile.id | return state
+  let icon : Int := if id.toNat == 132 then 513 else if id.toNat == 136 then 538 else 0
+  if icon == 0 then return state
+  let ci := { state.candleInteraction with noThrow := 2, cursorItemIconEnabled := true, cursorItemIconID := icon }
+  let state := { state with candleInteraction := ci, throwNoThrow := 2 }
+  if !ci.tileInteractAttempted || !ci.releaseUseTile then return state
+  let header := state.terrain.header
+  let rules : OriginalWiringSwitches.Rules := {
+    maxTilesX := header.width, maxTilesY := header.height, worldSurface := header.surface
+    downedPlantBoss := header.downedPlantBoss }
+  let sound : OriginalWiringSwitches.Sound := { context := client.tileHitContext.getD {}, mechPlaying := state.mechPlaying }
+  let out := OriginalWiringSwitches.hitSwitch rules sound point.x point.y
+    { terrain := state.trackTerrain, random := state.itemRandom }
+  let note := fun (notes : Array String) (s : String) => if notes.contains s then notes else notes.push s
+  if let some why := out.unsupported then
+    return { state with wiringBoundaries := note state.wiringBoundaries s!"Wiring.HitSwitch({point.x}, {point.y}): {why}" }
+  let mut notes := state.wiringBoundaries
+  let mut sounds := state.switchSounds
+  for event in out.events do
+    match event with
+    | .sound _ (some played) => sounds := sounds.push played
+    | .addWater x y => notes := note notes s!"Wiring.HitSwitch: Liquid.AddWater({x}, {y}) has no owner here"
+    | .square x y | .tileFrame x y =>
+      -- the leaf frames switches and levers itself; an ordinary block's atlas frame needs the framing owner
+      if x ≥ 0 && y ≥ 0 then
+        if let some cell := out.state.terrain.tile? x.toNat y.toNat then
+          if let some other := cell.id then
+            if other.toNat != 132 && other.toNat != 136 then
+              notes := note notes "Wiring.HitSwitch: ordinary-block frames after actuation are not recomputed"
+    | _ => pure ()
+  let state := { state with itemRandom := out.state.random, switchSounds := sounds, wiringBoundaries := notes
+                            candleInteraction := { ci with tileInteractionHappened := true } }
+  return state.adoptTerrain out.state.terrain (some [])
+
 private def State.lookForCandleInteractions (state : State) (client : ClientInput)
     (mouse : Option (Float32 × Float32)) (crowdControlled : Bool) : State := Id.run do
   let point : OriginalCandleInteraction.Point := match mouse with
@@ -2134,7 +2442,7 @@ private def State.lookForCandleInteractions (state : State) (client : ClientInpu
       talkNPC := client.talkNPC, npcChatRelease := client.npcChatRelease
       hasInteractableObjectThatIsNotATile := client.nonTileInteraction }
   let state := { state with candleInteraction := output.state, throwNoThrow := output.state.noThrow.toNat }
-  let some edit := output.edit | return state
+  let some edit := output.edit | return state.useSwitch client point
   let some tile := state.terrain.tile? edit.point.x.toNat edit.point.y.toNat | return state
   let terrain := state.trackTerrain
   let terrain := (terrain.replaceTile edit.point.x.toNat edit.point.y.toNat
@@ -2234,28 +2542,7 @@ private def State.fallBlock (state : State) (grid : Grid) (before : Health)
   return if tail.record.lethal then state.registerDeath grid none viewport (some 0) client else state
 
 -- BEGIN B-ZONE actions-quick (S02)
-/-- `LegacySoundPlayer.PlaySound(2, x, y, style)` for the potion use sounds (Item2 / Item3): the same gates
-and volume/pan as the verified swing (`OriginalItemUseSound.playSwing`), no voice choice (that is style 1
-only, IL_04ab), then the ordinary pitch sample `Next(-6, 7) * 0.01` (IL_0738..074b). Styles with their own
-volume / pitch branches are refused by the caller. -/
-private def playPotionSound (style : Nat) (x y : Int) (context : OriginalTileHitEffects.Context)
-    (random : UnifiedRandom) : Option OriginalTileHitEffects.PlayedSound × UnifiedRandom := Id.run do
-  if context.dedicatedServer || !context.audioSupported || context.soundVolume == 0 then
-    return (none, random)
-  let global := x == -1 || y == -1
-  if !global && (context.generating || context.netMode == 2) then return (none, random)
-  let offset : OriginalCollision.Vector := ⟨single x - context.cameraCenter.x, single y - context.cameraCenter.y⟩
-  let distance := Float32.sqrt (offset.x * offset.x + offset.y * offset.y)
-  if !global && !(distance < context.attenuationDistance) then return (none, random)
-  let clamp (lo hi v : Float32) : Float32 := if v < lo then lo else if v > hi then hi else v
-  let pan := if global then 0 else clamp (-1) 1 (offset.x / (context.maxWorldViewWidth * 0.5))
-  let volume := if global then 1 else 1 - distance / context.attenuationDistance
-  let volume := min 1 (clamp 0 1 volume * context.soundVolume)
-  if !(volume > 0) then return (none, random)
-  let (pitch, random) := random.next (-6) 7
-  return (some { request := { typeId := 2, x, y, style }, variation := 0, volume, pan
-                 pitch := clamp (-1) 1 (single pitch * 0.01) }, random)
-
+-- (playPotionSound moved to B-ZONE projectiles-bow by B2: the S06 ItemCheck path needs it earlier)
 /-- `Player.Update` IL_0d87..0dd3 through `OriginalPlayerActions.quickKeys`: the QuickHeal gate, then the
 QuickMana gate. The two gates are independent (each reads and writes only its own control/release pair), so
 the session runs them as two `quickKeys` calls, one with only that key's control, and takes each gate's own
@@ -2427,7 +2714,28 @@ private def State.updatePlayer (state : State) (grid : Grid) (input : Controls) 
     | some (_, t) => { state with potionDelay := t - 1 }
     | none => state
   -- END B-ZONE actions-potion-sickness
+  -- BEGIN B-ZONE potionbuffs-update (S06): opened by main A2 (2026-11-20). `buffed` is this update's
+  -- UpdateBuffs result (`OriginalPlayerEquipment.update` reads it next). B may replace it with
+  -- `OriginalPlayerActions.buffUpdate` (ResetEffects resize/reset, UpdateBuffs, expiry and immunity loops)
+  -- on the same buff slots; an OutOfScope buff → `combat.npcBoundary`. Its `lights` go to the S01
+  -- `addLight` queue (B-ZONE lighting-add-lights) in Player.Update order.
+  -- B2 (S06): the potion effect branches on the same slots before the shared decrement (slot order), then the
+  -- session's own UpdateBuffs (single decrement, Cursed/On Fire!/Honey flags, expiry loop), then the immunity loop
+  -- (IL_3361..33a5: Obsidian Skin's buffImmune[24] deletes On Fire! in the same update).
+  let potionBody : OriginalPotionBuffs.Body := {
+    positionX := state.player.body.position.x, positionY := state.player.body.position.y
+    width := state.player.body.width, height := state.player.body.height }
+  let (potionStats, potionLights) := OriginalPlayerActions.potionEffects potionBody
+    { types := state.health.buffType, times := state.health.buffTime } state.potionStats
   let buffed := state.health.updateBuffs
+  let buffed := if !potionStats.immuneOnFire then buffed else
+    let slots := OriginalPotionBuffs.removeImmune { types := buffed.buffType, times := buffed.buffTime }
+      (· == OriginalPotionBuffs.onFire)
+    { buffed with buffType := slots.types, buffTime := slots.times }
+  -- Regeneration's +4 is added by UpdateBuffs before UpdateEquips adds the equipment's.
+  let buffed := { buffed with lifeRegen := buffed.lifeRegen + potionStats.lifeRegen }
+  let state := { state with potionStats, potionLights }
+  -- END B-ZONE potionbuffs-update
   let effects := OriginalPlayerEquipment.update state.equipment (state.equipmentContext buffed)
   let state := { state with equipmentEffects := some effects }
   -- UpdateLuck (IL_24cb) follows UpdateEquips and UpdateArmorSets; the spawner reads its result.
@@ -2465,8 +2773,11 @@ private def State.updatePlayer (state : State) (grid : Grid) (input : Controls) 
   -- A typed-zero stone still blocks this tick even when cleanup turns it to air.
   -- Mouse58 is excluded; WorksInVoidBag[4346] is false in this desktop build.
   let preventAllItemPickups := state.carriedItems.any (·.any (fun stack => stack.item == 4346))
+  -- BEGIN B-ZONE accessory-move-begin (S07): the start of the Player.Update movement slice (horizontal input,
+  -- run/dash, jump); B may switch it to OriginalPlayerActions.accessoryFrame when slots 3..7 are all covered
   let state := (state.refreshInventory.beginMove input).grabItems selected
     (client.bind (·.tileHitContext)) preventAllItemPickups
+  -- END B-ZONE accessory-move-begin
   if state.combat.textBoundary.isSome then return state
   -- LookForTileInteractions is after dropItemCheck/GrabItems and before
   -- NPC contact, collision movement and ItemCheck. Hover protects the next drop.
@@ -2522,18 +2833,26 @@ private def State.updatePlayer (state : State) (grid : Grid) (input : Controls) 
   let state := if diedInLiquid then
       state.registerDeath grid none viewport (some liquidReason) client
     else state
+  -- BEGIN B-ZONE accessory-move-finish (S07): collision and the end of the movement slice; with accessoryFrame,
+  -- `fallDamage = some d` goes to the existing Player.Hurt(ByOther(0), d) path (registerDeath / hurts)
   let player : OriginalPlayerWet.Player := ⟨state.player, { state.playerLiquid with lavaWet := lava }⟩
   let player := player.contactWith hit
   let before := player.move.body
   let itemRandom := OriginalPlayerRandom.crackedBrickCheck grid before shimmering state.itemRandom
   let player := player.finish grid
+  -- END B-ZONE accessory-move-finish
   -- FloorVisuals: a window client's dirt dust goes into the real shared pool.
   let floorPool := viewport.map fun _ => state.combat.dustPool viewport
   let (_, floorDust, itemRandom) := OriginalPlayerRandom.floorVisualsWithPool grid before player.move.body
     player.liquid.wet floorPool itemRandom
   let state := { state with player := player.move, playerLiquid := player.liquid, itemRandom
                             combat := { state.combat with guideDust := state.combat.guideDust ++ floorDust } }
-  let state := if !crowdControlled && (state.equipped selected).all (·.item != 2269) then
+  -- S09 (A2, 2026-11-20): a held bow's ItemCheck Next(3) (IL_0290/02f4) is drawn by the BowUse leaf inside
+  -- `useBowItem` at its own position, so it is not drawn here too (B3 EntryBowReplay: one extra draw per bow frame).
+  -- OPEN: the 0-roll `revolverCritChanceBonus -= 2` is not applied here (only the Revolver 2269 reads it).
+  let heldBow := (state.equipped selected).any fun stack =>
+    match OriginalPlayerActions.actionOf stack.item.toNat with | .bow _ => true | _ => false
+  let state := if !crowdControlled && !heldBow && (state.equipped selected).all (·.item != 2269) then
       { state with itemRandom := OriginalPlayerRandom.otherItemRevolverDecay state.itemRandom }
     else state
   -- A player who died earlier in this update (contact, lava, fall) still reaches ItemCheck
@@ -2603,6 +2922,35 @@ private def bossTypes : Array Nat := #[4, 35, 50, 113, 125, 126, 127, 134, 222, 
 private def dangerTypes : Array Nat := #[13, 14, 15, 399, 422, 493, 507, 517]
 private def townPetTypes : Array Nat := #[637, 638, 656, 670, 678, 679, 680, 681, 682, 683, 684]
 
+/-- `NPCID.Sets.SearchSpawnSlotsInReverse` and `CannotSpawnInSlot0` as the running original initialised them
+(TownProbe survey, `.lake/original-town-npc-spawn/survey-x5t84m3l/native.json`). -/
+private def searchReverseTypes : Array Nat := #[222, 245]
+private def cannotSlot0Types : Array Nat := #[7, 8, 9, 10, 11, 12, 13, 14, 15, 39, 40, 41, 87, 88, 89, 90, 91, 92, 95, 96,
+  97, 98, 99, 100, 117, 118, 119, 134, 135, 136, 375, 402, 412, 413, 414, 454, 455, 456, 457, 458, 459, 510, 511, 512, 513,
+  514, 515, 621, 622, 623]
+/-- `Main.MaxWorldViewSize` of the survey (`CheckForHousesNearAPlayer`'s search rectangle). -/
+private def maxWorldViewSize : Int × Int := (1920, 1200)
+private def npcTypeMask (types : Array Nat) : Array Bool := (Array.range 697).map types.contains
+
+/-- `Main.npc[i]` as `OriginalTownNpcSpawn` reads it. `lookForHomeTimeout` is not tracked by the session (0);
+`canBeReplacedByOtherNPCs` is false for every actor the session runs. -/
+private def townSpawnSlots (combat : OriginalCombat.State) : Array OriginalTownNpcSpawn.Slot :=
+  (Array.range 200).map fun i =>
+    let actor := combat.actors[i]?.getD .empty
+    let r := actor.resident?
+    { npc := { active := actor.active, type := actor.typeId, townNPC := r.isSome
+               homeless := (r.map (·.homeless)).getD false, homelessDespawn := (r.map (·.homelessDespawn)).getD false
+               homeTileX := (r.map (·.homeTile.1)).getD (-1), homeTileY := (r.map (·.homeTile.2)).getD (-1)
+               housingCategory := (OriginalHousingTables.housingCategory actor.typeId).getD 0 }
+      spawnSlotProtected := Int.ofNat (combat.protectedSlots[i]?.getD 0) }
+
+/-- The `OriginalTownNpcSpawn.Context` of this single-player session. -/
+private def townSpawnContext (world : OriginalHousing.World) (header : OriginalWorld.Header)
+    (players : Array OriginalTownNpcSpawn.PlayerBox) : OriginalTownNpcSpawn.Context :=
+  { world, invasionType := header.invasionType, isTownPet := npcTypeMask townPetTypes
+    searchSpawnSlotsInReverse := npcTypeMask searchReverseTypes, cannotSpawnInSlot0 := npcTypeMask cannotSlot0Types
+    getGoodWorld := header.forTheWorthy, players }
+
 /-- One `Main.UpdateTime` through `OriginalTimeCaller` (Main.UpdateWorld_Time's SwapRandom stream is the
 forest's `timeRandom`, carried inside the caller's state). -/
 private def State.advanceTimeCaller (state : State) (header : OriginalWorld.Header) (client : Option ClientInput) :
@@ -2645,7 +2993,7 @@ private def State.advanceTimeCaller (state : State) (header : OriginalWorld.Head
     | none => {}
   let tf := header.timeFlags
   let progress : OriginalWorldTimePhase.Progress := {
-    eye := header.downedEye, evil := header.downedEvilBoss, skeletron := state.downedSkeletron
+    eye := state.downedEye, evil := header.downedEvilBoss, skeletron := state.downedSkeletron
     slimeKing := header.downedSlimeKing, queenBee := header.downedQueenBee
     mech1 := header.downedMech[0]!, mech2 := header.downedMech[1]!, mech3 := header.downedMech[2]!
     mechAny := header.downedMech[3]!, plant := header.downedPlantBoss, moonLord := tf.downedMoonlord
@@ -2746,16 +3094,38 @@ private def State.advanceTimeCaller (state : State) (header : OriginalWorld.Head
         let events := events ++ result.events.map fun | .notifyProgressionEvent e => e.toNat
         .ok ((combat, result.state, events), .unit)
     | .spawnOldMan x y =>
-      -- NPC.NewNPC(GetSpawnSourceForTownSpawn, x, y, 37): Bottom-centre anchor, Old Man 18 x 40
-      match combat.firstSpawnSlot with
-      | none => .error "spawnOldMan: no free NPC slot"
-      | some slot =>
+      -- NPC.NewNPC(GetSpawnSourceForTownSpawn, x, y, 37, Start 0) through the released town spawn chain
+      -- (`OriginalTownNpcSpawn.newNPC`: GetAvailableNPCSlot with the NPC sets; the Old Man's SetDefaults draws
+      -- nothing). In a "for the worthy" world NewNPC first rolls Main.rand, which this callee is not given.
+      let ctx := townSpawnContext housingWorld header #[]
+      let sim : OriginalTownNpcSpawn.Sim := {
+        st := { room, townNPCCanSpawn := #[], rng := UnifiedRandom.seed 0 }, slots := townSpawnSlots combat }
+      let found : Except String Nat :=
+        if ctx.getGoodWorld then .error "spawnOldMan: NewNPC's getGoodWorld roll needs the census Main.rand"
+        else (OriginalTownNpcSpawn.newNPC ctx 37 0).run' sim
+      match found with
+      | .error why => .error why
+      | .ok slot =>
+        if slot ≥ OriginalTownNpcSpawn.maxNPCs then .error "spawnOldMan: no free NPC slot (NewNPC returned Main.npc[200])" else
         let resident : OriginalForestGuide.Resident := {
           kind := .oldMan, position := ⟨OriginalCollision.single (x - 9), OriginalCollision.single (y - 40)⟩ }
         .ok (({ combat.setActor slot (.townResident resident) with oldManChanged := true }, room, events), .npcSlot slot)
     | other => .error s!"UpdateTime callee {reprStr other} not ported"
+  -- `NPC.SpawnOnPlayer(p, 4)` of the dusk branch (`WorldGen.spawnEye`) on the phase's own Main.rand:
+  -- the Eye takes its slot (protected = 2) and its "has awoken!" line goes to `combat.bossChats`
+  let grid := Grid.ofTerrain state.terrain OriginalTileRules.collision
+  let bossCallee : OriginalTimeCaller.BossCallee (OriginalCombat.State × OriginalHousing.RoomState × Array Nat) :=
+    fun player npcType random (combat, room, events) =>
+      if npcType != OriginalEyeOfCthulhu.eyeType then
+        .error s!"UpdateTime callee NPC.SpawnOnPlayer({player}, {npcType}) not ported"
+      else
+        -- the dusk branch runs at night; SpawnOnPlayer does not read Main.IsItDay
+        match combat.spawnEyeOnPlayer grid false state.player.body state.health.dead player random with
+        | .ok (combat, random) => .ok ((combat, room, events), random)
+        | .error why => .error why
+  let chatsBefore := state.combat.bossChats.size
   let room := state.housingRoom.getD (OriginalHousing.RoomState.afterCctor OriginalHousingTables.tileCount)
-  match OriginalTimeCaller.step tc live callee (state.combat, room, #[]) with
+  match OriginalTimeCaller.step tc live callee (state.combat, room, #[]) (some bossCallee) with
   | .error why =>
     return { state with forest := some { forest with stopped := forest.stopped.or (some s!"UpdateTime: {why}") } }
   | .ok out =>
@@ -2794,7 +3164,59 @@ private def State.advanceTimeCaller (state : State) (header : OriginalWorld.Head
     -- each completion: Main.NewText → PlaySound(SoundID.MenuTick), one SoundStyle sample
     let state := { state with forest := some forestAfter, combat, achievements, achievementsCompleted := completed
                               housingRoom := some room }
-    return state.takeStyleSamples completed.size
+    -- boss announcements of this UpdateTime: Main.NewText → PlaySound(12), one sample each
+    let announced := combatOut.bossChats.size - chatsBefore
+    return state.takeStyleSamples (completed.size + announced)
+
+/-- `WorldGen.UpdateWorld`'s town-NPC part (IL_013f..014d, and `TrySpawningTownNPC` after each random tile update), in
+`UpdateWorld_WorldGenAndInvasion` after `UpdateTime`. `UpdatePrioritizedTownNPC` reads no random: it runs here through
+`OriginalTownNpcSpawn` and feeds the census's `prioritizedTownNPCType`. `CheckForHousesNearAPlayer` and
+`TrySpawningTownNPC` draw from the `UpdateWorldGen` stream (`Main.SwapRandom("UpdateWorldGen")`), which
+`Wiring.UpdateMech`, `TileEntity.PerformUpdates` and the random tile updates (not transcribed) draw from too: the session
+owns no such stream, so they are not run. Where their outcome could be seen (a house wall inside the 300-try rectangle, a
+homeless town NPC, a town NPC that may arrive) the gap is named once in `worldGenBoundaries`. -/
+private def State.updateWorldGenTown (state : State) (header : OriginalWorld.Header) : State := Id.run do
+  let some forest := state.forest | return state
+  let some tc := forest.timeCaller | return state
+  if forest.stopped.isSome then return state
+  let phase := tc.phase
+  let room := state.housingRoom.getD (OriginalHousing.RoomState.afterCctor OriginalHousingTables.tileCount)
+  let mut sim : OriginalTownNpcSpawn.Sim := {
+    st := { room, townNPCCanSpawn := phase.townCanSpawn, prioritizedTownNPCType := Int.ofNat phase.prioritizedTown
+            rng := UnifiedRandom.seed 0 }
+    slots := townSpawnSlots state.combat }
+  match OriginalTownNpcSpawn.updatePrioritizedTownNPC.run sim with
+  | .error why =>
+    return { state with forest := some { forest with stopped := some s!"UpdatePrioritizedTownNPC: {why}" } }
+  | .ok ((), s) => sim := s
+  let tc := { tc with phase := { phase with prioritizedTown := sim.st.prioritizedTownNPCType.toNat } }
+  let mut notes := state.worldGenBoundaries
+  let homeless := state.combat.residents.any fun n => n.active && n.homeless
+  let homelessNote := "UpdatePrioritizedTownNPC: NPC.lookForHomeTimeout of a homeless town NPC is not tracked (taken as 0)"
+  if homeless && !notes.contains homelessNote then notes := notes.push homelessNote
+  let housesNote := "CheckForHousesNearAPlayer: a house wall lies in its 300-try rectangle and its Main.rand " ++
+    "(UpdateWorldGen) has no owner: SpawnTownNPC(x, y, false) and the WorldGen room statics it moves are not run"
+  if !notes.contains housesNote then
+    -- IL_003b..007c: the player's centre tile, inflated by MaxWorldViewSize / 32 and clamped 10 tiles inside the world
+    let body := state.player.body
+    let tx := (body.position.x + (20 : Float32) / 2).toInt32.toInt >>> 4
+    let ty := (body.position.y + (42 : Float32) / 2).toInt32.toInt >>> 4
+    let (ax, ay) := (maxWorldViewSize.1.tdiv 32, maxWorldViewSize.2.tdiv 32)
+    let clamp := fun (v hi : Int) => max 10 (min v (hi - 10))
+    let (wide, high) : Int × Int := (header.width, header.height)
+    let (left, right) := (clamp (tx - ax) wide, clamp (tx + ax) wide)
+    let (top, bottom) := (clamp (ty - ay) high, clamp (ty + ay) high)
+    let mut found := false
+    for x in [left.toNat:right.toNat] do
+      for y in [top.toNat:bottom.toNat] do
+        if let some tile := state.terrain.tile? x y then
+          if OriginalHousingTables.wallHouse[tile.wall.toNat]?.getD false then found := true; break
+      if found then break
+    if found then notes := notes.push housesNote
+  let arrivalNote := "TrySpawningTownNPC: a town NPC may arrive or move in after a random tile update " ++
+    "(WorldGen.UpdateWorld's tile updates and their Main.rand are not transcribed)"
+  if (homeless || phase.townCanSpawn.any id) && !notes.contains arrivalNote then notes := notes.push arrivalNote
+  return { state with forest := some { forest with timeCaller := some tc }, worldGenBoundaries := notes }
 
 /-- `Main.AnyDanger(true, false, false)` as rain reads it: the boss-NPC cache of the last NPC update
 (the active actors) or an invasion; Moon Lord countdown, moons and DD2 are not part of this session. -/
@@ -2910,12 +3332,13 @@ private def State.stepWith (state : State) (input : Controls) (selected : Nat)
     candlePlacementSound := none
     selectionMenuTick := false, blackFade := false
     -- BEGIN B-ZONE actions-update-reset (S02)
-    quickSoundRequests := #[], quickSounds := #[]
+    quickSoundRequests := #[], quickSounds := #[], bowUseSounds := #[], switchSounds := #[]
     -- END B-ZONE actions-update-reset
     -- DoUpdateInWorld_Inner increments GameUpdateCount before anything else.
     updateCount := state.updateCount + 1
     combat := {state.combat.updateProtectedSpawnSlots with
-      textFonts := (client.bind (·.combatTextFonts)).or state.combat.textFonts} }
+      textFonts := (client.bind (·.combatTextFonts)).or state.combat.textFonts
+      eyeWorld := some (state.eyeFacts selected)} }
   let frame : Option OriginalForest.FrameInputs := (client.bind (·.camera)).map fun camera =>
     { grid := Grid.ofTerrain state.terrain OriginalTileRules.collision
       screenPosition := ⟨camera.position.1, camera.position.2⟩
@@ -2933,13 +3356,15 @@ private def State.stepWith (state : State) (input : Controls) (selected : Nat)
   if state.combat.textBoundary.isSome then state else
   -- Later readers of HeldItem see the selection SelectedItemState.Update just left.
   let selected := if state.selectionLive then state.selection.selected else selected
+  -- the NPC phase and UpdateTime's SpawnOnPlayer read the held item as the player update left it
+  let state := { state with combat := { state.combat with eyeWorld := some (state.eyeFacts selected) } }
   let grid := Grid.ofTerrain state.terrain OriginalTileRules.collision
   let header := state.terrain.header
   let world := combatWorld state grid
   let body := state.player.body
   let townWorld : Option OriginalForestGuide.World := state.forest.map fun forest =>
     { grid, dungeon := header.dungeon, dayTime := state.dayTime, eclipse := header.eclipse
-      downedSkeletron := state.downedSkeletron, downedEye := header.downedEye
+      downedSkeletron := state.downedSkeletron, downedEye := state.downedEye
       downedEvilBoss := header.downedEvilBoss, downedQueenBee := header.downedQueenBee
       downedGoblins := header.downedGoblins, crimson := header.crimson
       time := forest.clock.time, surface := header.surface, rockLayer := header.rockLayer
@@ -3081,6 +3506,10 @@ private def State.stepWith (state : State) (input : Controls) (selected : Nat)
   -- `Main.gamePaused` false and `netMode` 0 (single-player session without a pause).
   let state : State := Id.run do
     let mut rt := state.lighting
+    -- B2 (S06): UpdateBuffs (Shine) runs before ItemCheck's held-item light in Player.Update
+    for light in state.potionLights do
+      rt := OriginalLightingRuntime.addLight rt false 0 (Int32.ofInt light.x) (Int32.ofInt light.y)
+        light.r light.g light.b
     for light in state.heldItemLights do
       match OriginalLightingRuntime.addLightAt rt false 0 (light.position.x, light.position.y)
           light.r light.g light.b with
@@ -3092,7 +3521,8 @@ private def State.stepWith (state : State) (input : Controls) (selected : Nat)
     return { state with lighting := rt }
   if state.lightingFault.isSome then state else
   -- END B-ZONE lighting-add-lights
-  let state := if state.forest.any (·.timeCaller.isSome) then state.advanceTimeCaller header client else
+  let state := if state.forest.any (·.timeCaller.isSome) then
+    (state.advanceTimeCaller header client).updateWorldGenTown header else
     let state := { state with
       forest := state.forest.map fun forest =>
         let townCount := state.combat.residents.countP fun (n : OriginalForestGuide.Resident) =>

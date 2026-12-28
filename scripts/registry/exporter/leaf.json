@@ -1,0 +1,10 @@
+{
+ "leaf": "registry exporter (not a leaf): ID tables, method inventories, aiStyle dispatch, system call lists",
+ "formal": [],
+ "sources": {},
+ "probe": "Probe.cs",
+ "patch": null,
+ "captures": [{"name": "tables", "cases": null, "args": [], "timeout": 1800}],
+ "replay": [],
+ "compressCorpus": false
+}

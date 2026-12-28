@@ -1,5 +1,7 @@
 # Lean4Terria
 
+> **开发已暂停（2026-12-28）**。当前源码快照为 [`pause-2026-12-28`](https://github.com/lyw-ops/Lean4Terria/tree/pause-2026-12-28)。继续开发请先读[交接记录](HANDOFF.md)和[验证资料索引](https://github.com/lyw-ops/Lean4Terria-archive/blob/pause-2026-12-28/INDEX.md)。
+
 用 Lean 4 手工复刻《泰拉瑞亚》桌面版 1.4.5.8 普通难度（Classic）。原版 C# 逻辑逐段转译成 Lean，保留随机数调用、分支和更新顺序，并用同版原版逐帧对照。窗口、键鼠和图形输出通过 raylib 接入。贴图、界面和字体直接读取本机 Steam 安装的原版 XNB 素材，仓库不附带任何原版素材。
 
 ## 当前状态
@@ -32,8 +34,12 @@ lake exe lean4terria_test
 ./scripts/package-macos.sh
 ```
 
-试玩包只含应用和许可文件。各模块与原版的逐帧对照证据在本地 `.lake/` 下，不纳入版本库。
+试玩包只含应用和许可文件。[验证资料库](https://github.com/lyw-ops/Lean4Terria-archive)收录自写工具、测试用例与历史报告。构建缓存、原版文件、个人存档和完整逐帧语料未收录。
 
 ## 参考
 
 机制和物品以 [Terraria 官方 Wiki](https://terraria.wiki.gg/) 为查询起点。Wiki 与程序实际表现不一致时，以 1.4.5.8 原版的实现和实测为准。
+
+## 许可
+
+本项目作者拥有权利的原创代码与文档采用 [MIT 许可证](LICENSE)。授权范围不包括 Terraria 的程序、素材、商标、第三方依赖和权属尚未明确的部分。涉及原版实现的转译与摘录，仅对其中作者有权授权的独立贡献适用 MIT。

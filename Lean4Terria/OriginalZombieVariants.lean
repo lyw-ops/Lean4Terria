@@ -429,4 +429,198 @@ def update (world : OriginalGreenSlime.World) (players : Array OriginalGreenSlim
   return { enemy := { wetEnemy with body := n }, nearby, effect, rng, dustPool := pool
            dust := splashDust, sounds := groan ++ actionSounds ++ splashSounds }
 
+/-! ## Stage B: strike, HitEffect, death, loot
+
+`StrikeNPC_Inner` is type independent for the family: the generic `OriginalStarterMelee.strikeNpc` runs on the
+combat view of the enemy (defense, knockback resistance and life come from the native defaults). The
+family-specific parts are the `NPC.HitEffect` dust/gore (`hitEffects`), the sounds and banner of the defaults
+table (`hitSound`, `deathSound`, `bannerInfo`) and the loot rules of `NPCLoot` (`dropLoot`), all verified
+against native runs. -/
+
+open OriginalNightEnemies (Gore HitEffects)
+
+/-- Gore of a killed walker: head, arm pair (at +20), leg pair (at +34). `ownScale` fragments use `NPC.scale`,
+the others the literal 1. `extra` is the loose gore 186/432 add at the end (a second one on `Next(2) == 0`). -/
+structure GoreSet where
+  head : Option Nat
+  arm : Nat
+  leg : Nat
+  ownScale : Bool
+  extra : Option Nat := none
+
+def goreSet? (npcType : Int) : Option GoreSet :=
+  match npcType with
+  | 3 | 430 => some ⟨some 3, 4, 5, false, none⟩
+  | 186 | 432 => some ⟨some 241, 4, 5, false, some 242⟩
+  | 187 | 433 => some ⟨none, 4, 5, false, none⟩
+  | 188 | 434 => some ⟨some 243, 244, 245, true, none⟩
+  | 189 | 435 => some ⟨some 246, 4, 5, false, none⟩
+  | 431 => some ⟨some 191, 192, 193, true, none⟩
+  | 436 => some ⟨some 262, 263, 264, true, none⟩
+  | _ => none
+
+private def goreInWorld (grid : Grid) (position : Vector) : Bool :=
+  let x := position.x.toInt32.toInt / 16
+  let y := position.y.toInt32.toInt / 16
+  0 ≤ x && x < (grid.width : Int) && 0 ≤ y && y < (grid.height : Int)
+
+/-- Ordinary `Gore.NewGore` (child safety disabled): allocation, then the Y and X draw. -/
+private def newGoreCore (grid : Grid) (occupied : Array Bool) (typeId : Nat) (position velocity : Vector)
+    (scale : Float32) (random : UnifiedRandom) : Array Bool × Option Gore × UnifiedRandom := Id.run do
+  let slot := (occupied.findIdx? (!·)).getD occupied.size
+  if slot ≥ 600 then return (occupied, none, random)
+  let (up, random) := random.next 10 31
+  let (side, random) := random.next (-20) 21
+  let active := goreInWorld grid position
+  let particle : Gore := {
+    slot, typeId, position, scale, active
+    velocity := ⟨velocity.x + single side * 0.1, velocity.y - single up * 0.1⟩ }
+  let occupied := occupied ++ Array.replicate (slot + 1 - occupied.size) false
+  return (occupied.set! slot active, if active then some particle else none, random)
+
+/-- `Color(0, 80, 255, 100)`, the Slimed Zombie's blue dust, packed R | G<<8 | B<<16 | A<<24. -/
+private def slimeBlue : UInt32 := 1694453760   -- 100 * 2^24 + 255 * 2^16 + 80 * 2^8
+
+/-- `NPC.HitEffect` for an active family member (the zombie block). The same global stream runs through every
+dust and gore allocation in source order. Nothing is allocated when `goreBlocked` (paused/generating). -/
+def hitEffects (grid : Grid) (pool : DustPool) (goreOccupied : Array Bool) (enemy : Enemy)
+    (direction : Int) (dealt : Float) (random : UnifiedRandom)
+    (goreBlocked : Bool := false) : HitEffects := Id.run do
+  let n := enemy.body
+  let mut out : HitEffects := { pool, goreOccupied, random }
+  if !n.active then return out
+  let dead := n.life ≤ 0
+  let slime := enemy.npcType == 187 || enemy.npcType == 433
+  let count := if dead then 50 else ((dealt / Float.ofInt n.lifeMax * 100).ceil).toUInt64.toNat
+  let speed : Vector :=
+    if dead then
+      if enemy.npcType == 190 then ⟨2 * single direction, -2⟩ else ⟨2.5 * single direction, -2.5⟩
+    else ⟨single direction, -1⟩
+  for _ in [:count] do
+    let (pool, particle, random) := out.pool.create {
+      position := n.position, width := n.width, height := n.height, typeId := 5, speed } out.random
+    out := { out with pool, random, dust := particle.elim out.dust out.dust.push }
+  let slimeDust := fun (out : HitEffects) (times : Nat) => Id.run do
+    let mut out := out
+    for _ in [:times] do
+      let (pool, particle, random) := out.pool.create {
+        position := n.position, width := n.width, height := 24, typeId := 4, speed := ⟨single direction, -1⟩
+        alpha := 125, color := slimeBlue } out.random
+      out := { out with pool, random, dust := particle.elim out.dust out.dust.push }
+    return out
+  let goreAt := fun (out : HitEffects) (typeId : Nat) (offset : Float32) (scale : Float32) =>
+    let (occupied, gore, random) := newGoreCore grid out.goreOccupied typeId (n.position + ⟨0, offset⟩) n.velocity scale out.random
+    { out with random, goreOccupied := occupied, gore := gore.elim out.gore out.gore.push }
+  if !dead then
+    if enemy.npcType == 187 then   -- 433 only has the death splash
+      out := slimeDust out ((dealt / Float.ofInt n.lifeMax * 200).ceil.toUInt64.toNat)
+    else if enemy.npcType == 186 then   -- 432 has no live gore
+      let (roll, random) := out.random.next 0 5
+      out := { out with random }
+      if roll == 0 && !goreBlocked then out := goreAt out 242 0 1
+    return out
+  if slime then out := slimeDust out 25
+  if goreBlocked then return out
+  if enemy.npcType == 190 then
+    out := goreAt out 249 0 1
+    let (occupied, gore, random) := newGoreCore grid out.goreOccupied 2 (n.position + ⟨14, 0⟩) n.velocity 1 out.random
+    return { out with random, goreOccupied := occupied, gore := gore.elim out.gore out.gore.push }
+  let some set := goreSet? enemy.npcType | return out
+  let scale : Float32 := if set.ownScale then n.scale else 1
+  if let some head := set.head then out := goreAt out head 0 scale
+  for (typeId, offset) in #[(set.arm, 20), (set.arm, 20), (set.leg, 34), (set.leg, 34)] do
+    out := goreAt out typeId offset scale
+  if let some extra := set.extra then
+    out := goreAt out extra 0 1
+    let (roll, random) := out.random.next 0 2   -- the second loose gore needs `Main.rand.Next(2) == 0`
+    out := { out with random }
+    if roll == 0 then out := goreAt out extra 0 1
+  return out
+
+/-- Native `HitSound`/`DeathSound` request styles come from the defaults table (id 3 / id 4). -/
+def hitSound (enemy : Enemy) : Option Sound := do
+  let d ← defaults? enemy.netId
+  return ⟨3, d.hitStyle, enemy.body.position⟩
+
+def deathSound (enemy : Enemy) : Option Sound := do
+  let d ← defaults? enemy.netId
+  return ⟨4, d.deathStyle, enemy.body.position⟩
+
+/-- `BannerID` and `BannerToItem` of the family member (native table). -/
+def bannerInfo (npcType : Int) : Option (Int × Int) := do
+  let d ← defaults? npcType
+  let item ← Tables.bannerItems.lookup d.banner
+  return (d.banner, item)
+
+/-! ### NPCLoot -/
+
+private def appendLoot (env : OriginalCombat.Loot.Context) (position : Vector)
+    (item : UInt16) (count : Nat) (loot : OriginalCombat.Loot.Result) : OriginalCombat.Loot.Result :=
+  let (prefixId, random) := OriginalNightEnemies.naturalPrefix item loot.random
+  let (drop, random) := OriginalItems.rollDropAt position
+    { OriginalItems.Stack.ofItem item count with prefixId } random env.grid
+  { drops := loot.drops.push drop, random }
+
+/-- `CommonDrop`: `RollLuck(denominator)`, then the amount `Next(min, max + 1)` and the item. -/
+private def commonDrop (env : OriginalCombat.Loot.Context) (position : Vector) (item : UInt16)
+    (denominator : Int) (low high : Int) (loot : OriginalCombat.Loot.Result) : OriginalCombat.Loot.Result :=
+  let (roll, random) := loot.random.next 0 denominator
+  if roll != 0 then { loot with random }
+  else
+    let (amount, random) := random.next low (high + 1)
+    appendLoot env position item amount.toNat { loot with random }
+
+/-- Full `NPCLoot` in an ordinary zero-luck, non-seasonal, pre-Hardmode Classic forest (global rules do not
+fire). The family rule lists, in the original order: 186/432 arrows; 187/433 gel and the Slime Staff; 431
+the one-of-three hat roll; every walker the Zombie Arm, Shackle and the 1/1500 drop; 188/189/434/435's
+wood only exists in a Skyblock world. 190 is the Cataract Eye. -/
+def dropLoot (env : OriginalCombat.Loot.Context) (enemy : Enemy) (rng : UnifiedRandom)
+    (eyeDefeatedNoAltars : Bool := false) : OriginalCombat.Loot.Result := Id.run do
+  let n := enemy.body
+  let position := OriginalCombat.Loot.dropPosition n.position n.width n.height
+  let mut out : OriginalCombat.Loot.Result := { random := rng }
+  if enemy.npcType == 190 then
+    -- Black Lens 1/100; its chained `TryIfFailedRandomRoll` rule gives the Lens 1/3 only when that roll failed
+    let before := out
+    out := commonDrop env position 236 100 1 1 out
+    if out.drops.size == before.drops.size then out := commonDrop env position 38 3 1 1 out
+    if eyeDefeatedNoAltars then out := commonDrop env position 43 50 1 1 out
+  else
+    match enemy.npcType with
+    | 186 | 432 => out := commonDrop env position 40 1 1 9 out
+    | 187 | 433 =>
+      out := commonDrop env position 23 1 1 2 out
+      out := commonDrop env position 1309 10000 1 1 out
+    | 431 =>
+      let (roll, random) := out.random.next 0 10
+      out := { out with random }
+      if roll == 0 then
+        let (which, random) := out.random.next 0 3
+        out := appendLoot env position (#[803, 804, 805][which.toNat]!) 1 { out with random }
+    | _ => pure ()
+    out := commonDrop env position 216 50 1 1 out
+    out := commonDrop env position 1304 250 1 1 out
+    out := commonDrop env position 5332 1500 1 1 out
+  out := OriginalCombat.Loot.dropMoneyAt env position n.value out
+  return OriginalCombat.Loot.dropHealsAt env position (n.lifeMax > 1 && n.damage > 0) out
+
+/-- One player hit, `StrikeNPC_Inner` then `HitEffect` (then `checkDead`'s `NPCLoot`). -/
+structure Strike where
+  enemy : Enemy
+  damage : Int
+  effects : HitEffects
+  loot : OriginalCombat.Loot.Result
+
+def strike (grid : Grid) (pool : DustPool) (goreOccupied : Array Bool) (env : OriginalCombat.Loot.Context)
+    (enemy : Enemy) (damage : Int) (knockBack : Float32) (hitDirection : Int) (crit : Bool)
+    (rng : UnifiedRandom) : Strike := Id.run do
+  let (hit, dealt, random) := OriginalStarterMelee.strikeNpc enemy.toCombatNpc damage knockBack hitDirection crit rng
+  let enemy := enemy.applyHit hit
+  let effects := hitEffects grid pool goreOccupied enemy hitDirection (Float.ofInt dealt) random
+  let loot : OriginalCombat.Loot.Result :=
+    if enemy.body.life ≤ 0 then dropLoot env enemy effects.random else { random := effects.random }
+  let enemy := if enemy.body.life ≤ 0 then { enemy with body := { enemy.body with active := false } } else enemy
+  return { enemy, damage := dealt, effects, loot }
+
+
 end Lean4Terria.OriginalZombieVariants

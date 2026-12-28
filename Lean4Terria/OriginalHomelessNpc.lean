@@ -267,6 +267,15 @@ def spawnHomelessNPCFinish (p : Pending) (q : Quick) (slot : Option Nat := none)
       homeless := q.homeless, homelessDespawn := q.homelessDespawn, progressionEvent := q.progressionEvent,
       announcement := variant.toNat } }
 
+/-- The key of the arrival line `SpawnHomelessNPC` broadcasts (`ChatHelper.BroadcastChatMessage(NetworkText.FromKey(key, name))`,
+IL_0806..0854): `Announcement.HomelessArrived_<variant>` while the new NPC is still homeless after `QuickFindHome`, else
+`Announcement.HasArrived`. -/
+def announcementKey (b : Birth) : String :=
+  if b.homeless then "Announcement.HomelessArrived_" ++ toString b.announcement else "Announcement.HasArrived"
+
+/-- The key `UnspawnHomelessNPC` broadcasts for the NPC it removes (`Lang.misc[35].Key`, IL_0175..01a2). -/
+def unspawnAnnouncementKey : String := "LegacyMisc.35"
+
 /-- `SpawnHomelessNPC` with `QuickFindHome` assumed to leave the new NPC's home as it is (valid only where no room check can
 succeed around the home tile; see the header). -/
 def spawnHomelessNPC (w : HWorld) (npcs : Array HNpc) (players : Array PlayerBox) (tiles : TileMap)

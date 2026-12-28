@@ -1,0 +1,61 @@
+{
+ "basis": ".lake/root-brain/MILESTONE-M1.md (Root, 2026-11-20): new world -> first week -> Eye of Cthulhu",
+ "note": "Entries not matched by any rule below get m1 = \"unknown\" (never guessed). false only where listed.",
+ "npcs": {
+  "true": {
+   "4": "Eye of Cthulhu (M1 goal)",
+   "5": "Servant of Cthulhu (EoC minion)",
+   "22": "Guide (spawns with the world)",
+   "17": "Merchant (first move-in)",
+   "18": "Nurse (milestone: housing, 商人/护士迁入)",
+   "38": "Demolitionist (move-in needs explosive in inventory, pre-boss)",
+   "19": "Arms Dealer (move-in needs gun/bullet, pre-boss)",
+   "207": "Dye Trader (move-in needs dye, pre-boss)",
+   "37": "Old Man (dungeon entrance, exists from world gen)",
+   "368": "Traveling Merchant (milestone: 旅商)",
+   "453": "Skeleton Merchant (underground, pre-boss)",
+   "369": "Angler (sleeping at the ocean from world gen)",
+   "624": "Gnome (milestone: 地精)",
+   "223": "Raincoat Zombie (milestone: 雨天 NPC)",
+   "224": "Flying Fish (milestone: 雨天 NPC)",
+   "225": "Umbrella Slime (milestone: 雨天 NPC)"
+  },
+  "false": {
+   "50": "King Slime: not on the new world -> EoC route (MILESTONE-M1 lists only EoC as boss)"
+  },
+  "fromLeafSpawnTables": {
+   "leaves": ["forest-spawn", "surface-night-spawn", "underground-spawn", "forest-night-spawn", "rain-npcs", "night-enemies", "forest-night-enemies", "cavern-enemies"],
+   "why": "NPCs that the vanilla day / night / underground / rain spawners (already transcribed leaves) can produce are met in the first week"
+  }
+ },
+ "items": {
+  "trueInternalNames": [
+   "CopperShortsword", "CopperPickaxe", "CopperAxe", "Wood", "WorkBench", "Torch", "WoodPlatform", "WoodenDoor",
+   "WoodenChair", "WoodenTable", "Furnace", "IronAnvil", "LeadAnvil", "Chest", "SuspiciousLookingEye",
+   "LesserHealingPotion", "HealingPotion", "WoodenArrow", "WoodenBow", "Gel", "Lens", "DirtBlock", "StoneBlock",
+   "CopperOre", "TinOre", "IronOre", "LeadOre", "CopperBar", "TinBar", "IronBar", "LeadBar", "Acorn", "Mushroom",
+   "Daybloom", "Bottle", "EmptyBucket", "WaterBucket", "Rope", "Candle", "Glowstick", "Shuriken", "WoodenSword",
+   "WoodenHammer", "CopperHammer", "IronPickaxe", "LeadPickaxe", "IronBroadsword", "IronBow", "FlamingArrow",
+   "SwiftnessPotion", "IronskinPotion", "RegenerationPotion", "Aglet", "HermesBoots", "CloudinaBottle",
+   "WoodHelmet", "WoodBreastplate", "WoodGreaves", "CopperHelmet", "CopperChainmail", "CopperGreaves"
+  ],
+  "why": "MILESTONE-M1 第一天/装备 rows: 采集/放置/合成/储物/液体、镐/药水/弓箭/武器数值、装备/增益药水、移动饰品, plus the EoC summon"
+ },
+ "projectiles": {
+  "fromM1Items": true,
+  "why": "projectiles shot by M1 items (Item.shoot)"
+ },
+ "families": {
+  "worldgen-pass": [true, "MILESTONE-M1 世界生成: all passes of an ordinary Classic world"],
+  "system:player-update": [true, "player loop needed from day one"],
+  "system:player-itemcheck": [true, "item use (G03)"],
+  "system:main-update": [true, "game loop"],
+  "system:main-time": [true, "day/night, first week"],
+  "system:npc-update": [true, "NPC update loop"],
+  "system:proj-update": [true, "projectile update loop"],
+  "system:worldgen-runtime": [true, "GenerateWorld / UpdateWorld"],
+  "system:draw": [true, "画面 row"],
+  "system:ui": [true, "inventory / chat / shop UI"],
+  "system:save": [true, "存档 row: save / exit / reopen"]
+ }
+}
